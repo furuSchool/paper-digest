@@ -78,12 +78,14 @@ async def run_migrations() -> None:
         "ALTER TABLE sources ADD COLUMN last_triggered_at TIMESTAMPTZ",
         "ALTER TABLE sources ADD COLUMN conference_name TEXT",
     ]
-    async with engine.begin() as conn:
-        for sql in migrations:
-            try:
+    # PostgreSQL では1つの文が失敗するとトランザクション全体がアボートされるため、
+    # 各マイグレーションを独立したトランザクションで実行する。
+    for sql in migrations:
+        try:
+            async with engine.begin() as conn:
                 await conn.execute(text(sql))
-            except Exception:
-                pass  # カラムが既に存在する場合は無視
+        except Exception:
+            pass  # カラムが既に存在する場合は無視
 
 
 async def init_db() -> None:
