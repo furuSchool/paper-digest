@@ -182,19 +182,14 @@ async def fetch_figures(papers: list[tuple[str | None, str | None]]) -> list[str
     return list(await asyncio.gather(*[fetch_figure_url(aid, url) for aid, url in papers]))
 
 
-async def prepare_figure_for_embed(
+async def prepare_figure_bytes(
     arxiv_id: str | None, paper_url: str | None = None
-) -> tuple[str, bool] | None:
+) -> bytes | None:
     """
-    配信用: figure を PNG bytes にして一時ストアに保存し、
-    バックエンドの一時 URL を返す。Drive は使用しない。
+    配信用: figure を PNG bytes で返す。呼び出し元で Drive 等にアップロードする。
 
     arxiv_id がある場合は arXiv HTML → arXiv PDF の順で試みる。
     arxiv_id がなく paper_url が .pdf の場合はそのPDFの1ページ目を使う。
-
-    戻り値: (embed_url, email_safe)
-      embed_url  → insertInlineImage に渡す URL（バックエンド一時 URL）
-      email_safe → True ならメール <img> にも使える
 
     None なら figure なし。
     """
@@ -213,19 +208,15 @@ async def prepare_figure_for_embed(
                     html_result = await _fetch_html_figure_bytes(arxiv_id, client)
                     if html_result:
                         png_bytes, _is_raster = html_result
-                        uid = store_temp_figure(png_bytes)
-                        url = f"{_backend_url()}/figure/temp/{uid}"
-                        logger.info("HTML figure prepared for %s: %s", arxiv_id, url)
-                        return url, False
+                        logger.info("HTML figure fetched for %s (%d bytes)", arxiv_id, len(png_bytes))
+                        return png_bytes
 
                     # 2. arXiv PDF 1ページ目フォールバック
                     logger.info("No HTML figure for %s, falling back to PDF page 1", arxiv_id)
                     pdf_png = await _fetch_pdf_page1_bytes(arxiv_id, client)
                     if pdf_png:
-                        uid = store_temp_figure(pdf_png)
-                        url = f"{_backend_url()}/figure/temp/{uid}"
-                        logger.info("PDF page 1 prepared for %s: %s", arxiv_id, url)
-                        return url, False
+                        logger.info("PDF page 1 fetched for %s (%d bytes)", arxiv_id, len(pdf_png))
+                        return pdf_png
 
                 # 3. 非arXiv論文(CVF等): paper_urlがPDFならその1ページ目を使う
                 if paper_url and paper_url.lower().endswith(".pdf"):
@@ -236,14 +227,12 @@ async def prepare_figure_for_embed(
                             None, _to_png, pdf_bytes, "pdf"
                         )
                         if png:
-                            uid = store_temp_figure(png)
-                            url = f"{_backend_url()}/figure/temp/{uid}"
-                            logger.info("CVF PDF figure prepared for %s: %s", paper_url, url)
-                            return url, False
+                            logger.info("CVF PDF figure fetched for %s (%d bytes)", paper_url, len(png))
+                            return png
 
         except Exception as e:
             logger.warning(
-                "prepare_figure_for_embed failed for arxiv=%s url=%s: %s",
+                "prepare_figure_bytes failed for arxiv=%s url=%s: %s",
                 arxiv_id, paper_url, e,
             )
 
@@ -252,13 +241,12 @@ async def prepare_figure_for_embed(
 
 async def prepare_figures_for_embed(
     papers: list[tuple[str | None, str | None]],
-) -> list[str | None]:
+) -> list[bytes | None]:
     """
-    複数論文の figure をまとめて準備する（配信用）。
+    複数論文の figure PNG bytes をまとめて取得する（配信用）。
     papers: [(arxiv_id, paper_url), ...] のリスト。
-    戻り値: 各論文の embed_url リスト（取得失敗は None）。
+    戻り値: 各論文の PNG bytes リスト（取得失敗は None）。
     """
-    results = await asyncio.gather(
-        *[prepare_figure_for_embed(arxiv_id, paper_url) for arxiv_id, paper_url in papers]
-    )
-    return [r[0] if r else None for r in results]
+    return list(await asyncio.gather(
+        *[prepare_figure_bytes(arxiv_id, paper_url) for arxiv_id, paper_url in papers]
+    ))

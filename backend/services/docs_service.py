@@ -1,6 +1,9 @@
+import asyncio
+import io
 import logging
 from datetime import datetime
 from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 from google.oauth2.credentials import Credentials
 from schemas import PaperSummary
 
@@ -84,6 +87,46 @@ def _build_doc_body(papers: list[PaperSummary], include_figures: bool = True) ->
     return insert_requests, link_requests
 
 
+def _upload_one_figure(drive_svc, png_bytes: bytes, filename: str) -> str:
+    """PNG を Google Drive にアップロードし、誰でも閲覧可能な公開URLを返す。"""
+    media = MediaIoBaseUpload(io.BytesIO(png_bytes), mimetype="image/png", resumable=False)
+    file = drive_svc.files().create(
+        body={"name": filename},
+        media_body=media,
+        fields="id",
+    ).execute()
+    file_id = file["id"]
+    drive_svc.permissions().create(
+        fileId=file_id,
+        body={"type": "anyone", "role": "reader"},
+    ).execute()
+    return f"https://drive.google.com/uc?export=view&id={file_id}"
+
+
+async def upload_figures_to_drive(
+    creds: Credentials,
+    fig_bytes_list: list[bytes | None],
+) -> list[str | None]:
+    """
+    PNG bytes のリストを Google Drive にアップロードし、公開URLリストを返す。
+    None のエントリはスキップして None を返す。
+    """
+    drive_svc = build("drive", "v3", credentials=creds)
+    results: list[str | None] = []
+    for idx, fb in enumerate(fig_bytes_list):
+        if fb is None:
+            results.append(None)
+            continue
+        try:
+            url = await asyncio.to_thread(_upload_one_figure, drive_svc, fb, f"figure_{idx}.png")
+            logger.info("Figure %d uploaded to Drive: %s", idx, url)
+            results.append(url)
+        except Exception as e:
+            logger.warning("Drive figure upload failed for index %d: %s", idx, e)
+            results.append(None)
+    return results
+
+
 async def create_doc(
     creds: Credentials,
     description: str,
@@ -94,11 +137,13 @@ async def create_doc(
     date_str = datetime.utcnow().strftime("%Y-%m-%d")
     doc_title = f"【{date_str}】{description}"
 
-    docs_service = build("docs", "v1", credentials=creds)
-    drive_service = build("drive", "v3", credentials=creds)
+    docs_svc = build("docs", "v1", credentials=creds)
+    drive_svc = build("drive", "v3", credentials=creds)
 
     # ドキュメント作成
-    doc = docs_service.documents().create(body={"title": doc_title}).execute()
+    doc = await asyncio.to_thread(
+        lambda: docs_svc.documents().create(body={"title": doc_title}).execute()
+    )
     doc_id: str = doc["documentId"]
 
     insert_requests, link_requests = _build_doc_body(papers, include_figures=True)
@@ -106,35 +151,45 @@ async def create_doc(
     # ① テキスト挿入・段落スタイル（1回目）
     if insert_requests:
         try:
-            docs_service.documents().batchUpdate(
-                documentId=doc_id,
-                body={"requests": insert_requests},
-            ).execute()
+            await asyncio.to_thread(
+                lambda: docs_svc.documents().batchUpdate(
+                    documentId=doc_id,
+                    body={"requests": insert_requests},
+                ).execute()
+            )
         except Exception as e:
             logger.warning("Doc batchUpdate with figures failed (%s), retrying without figures", e)
             insert_requests, link_requests = _build_doc_body(papers, include_figures=False)
             if insert_requests:
-                docs_service.documents().batchUpdate(
-                    documentId=doc_id,
-                    body={"requests": insert_requests},
-                ).execute()
+                await asyncio.to_thread(
+                    lambda: docs_svc.documents().batchUpdate(
+                        documentId=doc_id,
+                        body={"requests": insert_requests},
+                    ).execute()
+                )
 
     # ② ハイパーリンク適用（2回目）— insertText と同一バッチに含めると無効になる
     if link_requests:
-        docs_service.documents().batchUpdate(
-            documentId=doc_id,
-            body={"requests": link_requests},
-        ).execute()
+        await asyncio.to_thread(
+            lambda: docs_svc.documents().batchUpdate(
+                documentId=doc_id,
+                body={"requests": link_requests},
+            ).execute()
+        )
 
     # フォルダへ移動
     if folder_id:
-        file_meta = drive_service.files().get(fileId=doc_id, fields="parents").execute()
+        file_meta = await asyncio.to_thread(
+            lambda: drive_svc.files().get(fileId=doc_id, fields="parents").execute()
+        )
         current_parents = ",".join(file_meta.get("parents", []))
-        drive_service.files().update(
-            fileId=doc_id,
-            addParents=folder_id,
-            removeParents=current_parents,
-            fields="id, parents",
-        ).execute()
+        await asyncio.to_thread(
+            lambda: drive_svc.files().update(
+                fileId=doc_id,
+                addParents=folder_id,
+                removeParents=current_parents,
+                fields="id, parents",
+            ).execute()
+        )
 
     return f"https://docs.google.com/document/d/{doc_id}/edit"
