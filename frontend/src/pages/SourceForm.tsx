@@ -319,7 +319,7 @@ export default function SourceForm() {
           <legend>詳細設定</legend>
           <div style={{ marginBottom: "8px" }}>
             <label>配信件数<br />
-              <input type="number" min={1} max={50} value={maxResults} onChange={(e) => setMaxResults(Number(e.target.value))} />
+              <input type="number" min={1} max={200} value={maxResults} onChange={(e) => setMaxResults(Number(e.target.value))} />
             </label>
           </div>
           {sourceType === "arxiv" && (
@@ -347,13 +347,16 @@ export default function SourceForm() {
                     <input
                       type="number"
                       min={1}
-                      max={20}
+                      max={500}
                       value={citationTopMultiplier}
                       onChange={(e) => setCitationTopMultiplier(Number(e.target.value))}
-                      style={{ width: "30px" }}
+                      style={{ width: "50px" }}
                     />
                     {" "}件の中からランダムに配信する論文を選ぶ
                   </label>
+                  <p style={{ margin: "4px 0 0", fontSize: "12px", color: "#888" }}>
+                    例: 配信5件 × 100 = 上位500件からランダム選択（大きいほど長期間重複なく配信できます）
+                  </p>
                 </div>
               )}
             </>

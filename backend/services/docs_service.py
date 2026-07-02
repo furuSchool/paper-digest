@@ -51,8 +51,7 @@ def _build_doc_body(papers: list[PaperSummary], include_figures: bool = True) ->
                 "location": {"index": cursor},
                 "uri": url,
                 "objectSize": {
-                    "height": {"magnitude": 200, "unit": "PT"},
-                    "width": {"magnitude": 320, "unit": "PT"},
+                    "width": {"magnitude": 468, "unit": "PT"},
                 },
             }
         })

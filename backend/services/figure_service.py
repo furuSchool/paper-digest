@@ -1,5 +1,4 @@
 import asyncio
-import io
 import logging
 import os
 import uuid as uuid_module
