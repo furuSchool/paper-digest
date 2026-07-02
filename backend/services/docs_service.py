@@ -1,14 +1,18 @@
+import logging
 from datetime import datetime
 from googleapiclient.discovery import build
 from google.oauth2.credentials import Credentials
 from schemas import PaperSummary
 
+logger = logging.getLogger(__name__)
 
-def _build_doc_body(papers: list[PaperSummary]) -> tuple[list[dict], list[dict]]:
+
+def _build_doc_body(papers: list[PaperSummary], include_figures: bool = True) -> tuple[list[dict], list[dict]]:
     """
     Google Docs API 用のリクエストリストを構築する。
     insertText / updateParagraphStyle と updateTextStyle(link) を分けて返す。
     link は insertText と同一 batchUpdate に含めると適用されないため分離する。
+    include_figures=True の場合、figure_url がある論文に insertInlineImage を追加する。
     """
     insert_requests: list[dict] = []
     link_requests: list[dict] = []
@@ -37,6 +41,20 @@ def _build_doc_body(papers: list[PaperSummary]) -> tuple[list[dict], list[dict]]
             )
         cursor = end
 
+    def insert_image(url: str) -> None:
+        nonlocal cursor
+        insert_requests.append({
+            "insertInlineImage": {
+                "location": {"index": cursor},
+                "uri": url,
+                "objectSize": {
+                    "height": {"magnitude": 200, "unit": "PT"},
+                    "width": {"magnitude": 320, "unit": "PT"},
+                },
+            }
+        })
+        cursor += 1  # 画像は index を 1 消費する
+
     for i, paper in enumerate(papers, 1):
         title_text = f"[{i}] {paper.title}\n"
         title_start = cursor
@@ -52,6 +70,12 @@ def _build_doc_body(papers: list[PaperSummary]) -> tuple[list[dict], list[dict]]
                 }
             }
         )
+
+        # Figure 挿入
+        if include_figures and paper.figure_url:
+            insert_image(paper.figure_url)
+            insert("\n")
+
         insert(f"Authors: {', '.join(paper.authors)}\n")
         if paper.citation_count is not None:
             insert(f"引用数: {paper.citation_count}\n")
@@ -77,14 +101,23 @@ async def create_doc(
     doc = docs_service.documents().create(body={"title": doc_title}).execute()
     doc_id: str = doc["documentId"]
 
-    insert_requests, link_requests = _build_doc_body(papers)
+    insert_requests, link_requests = _build_doc_body(papers, include_figures=True)
 
     # ① テキスト挿入・段落スタイル（1回目）
     if insert_requests:
-        docs_service.documents().batchUpdate(
-            documentId=doc_id,
-            body={"requests": insert_requests},
-        ).execute()
+        try:
+            docs_service.documents().batchUpdate(
+                documentId=doc_id,
+                body={"requests": insert_requests},
+            ).execute()
+        except Exception as e:
+            logger.warning("Doc batchUpdate with figures failed (%s), retrying without figures", e)
+            insert_requests, link_requests = _build_doc_body(papers, include_figures=False)
+            if insert_requests:
+                docs_service.documents().batchUpdate(
+                    documentId=doc_id,
+                    body={"requests": insert_requests},
+                ).execute()
 
     # ② ハイパーリンク適用（2回目）— insertText と同一バッチに含めると無効になる
     if link_requests:

@@ -28,6 +28,7 @@ class Source(Base):
         Integer, nullable=False, default=5
     )
     llm_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    conference_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

@@ -1,10 +1,17 @@
 import json
 import os
 import re
+from typing import Protocol
 from google import genai
-from services.arxiv_service import ArxivPaper
 
 MODEL_NAME = "gemini-3.1-flash-lite"
+
+
+class _Paper(Protocol):
+    paper_id: str
+    title: str
+    authors: list[str]
+    abstract: str
 
 
 def _get_client() -> genai.Client:
@@ -23,18 +30,18 @@ def _extract_json(text: str) -> str:
 
 
 async def summarize_papers(
-    papers: list[ArxivPaper],
+    papers: list[_Paper],
     extra_prompt: str | None = None,
 ) -> dict[str, str]:
     """
     論文の日本語要約生成。
-    {arxiv_id: summary_ja} の dict を返す。
+    {paper_id: summary_ja} の dict を返す。
     extra_prompt が設定されている場合、基本プロンプトの末尾に追記する。
     """
     client = _get_client()
 
     papers_text = "\n\n".join(
-        f"ID:{p.arxiv_id}\nTitle: {p.title}\nAuthors: {', '.join(p.authors)}\nAbstract: {p.abstract}"
+        f"ID:{p.paper_id}\nTitle: {p.title}\nAuthors: {', '.join(p.authors)}\nAbstract: {p.abstract}"
         for p in papers
     )
 
@@ -55,10 +62,10 @@ async def summarize_papers(
 {papers_text}
 
 ## 出力形式
-以下のJSON形式で出力してください（コードブロックで囲む）:
+以下のJSON形式で出力してください（コードブロックで囲む）。キーは論文リストの ID: に記載された値をそのまま使ってください:
 ```json
 {{
-  "arxiv_id": "日本語要約",
+  "<ID値>": "日本語要約",
   ...
 }}
 ```{extra_section}"""
@@ -72,6 +79,6 @@ async def summarize_papers(
     try:
         summaries: dict[str, str] = json.loads(raw)
     except json.JSONDecodeError:
-        summaries = {p.arxiv_id: "" for p in papers}
+        summaries = {p.paper_id: "" for p in papers}
 
     return summaries

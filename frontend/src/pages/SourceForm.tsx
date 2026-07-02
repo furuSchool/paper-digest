@@ -16,6 +16,15 @@ const ARXIV_CATEGORY_PRESETS: { id: string; desc: string }[] = [
 
 const ARXIV_CAT_PATTERN = /^[a-z-]+\.[A-Z]{2,}$/;
 
+const CONFERENCE_OPTIONS = [
+  "CVPR2026", "CVPR2025",
+  "ICCV2025", "ICCV2023",
+  "ECCV2024",
+  "ICLR2026", "ICLR2025",
+  "NeurIPS2025", "NeurIPS2024",
+  "ICML2025", "ICML2024",
+];
+
 type FormInterest = {
   arxiv_categories: string[];
   keywords: string[];
@@ -47,6 +56,8 @@ export default function SourceForm() {
   const [keywordInput, setKeywordInput] = useState("");
   const [customCatInput, setCustomCatInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [sourceType, setSourceType] = useState<"arxiv" | "conference">("arxiv");
+  const [conferenceName, setConferenceName] = useState("");
 
   useEffect(() => {
     if (!isEdit) return;
@@ -65,6 +76,8 @@ export default function SourceForm() {
       setCitationFilterEnabled(source.citation_filter_enabled);
       setCitationTopMultiplier(source.citation_top_multiplier);
       setLlmPrompt(source.llm_prompt ?? "");
+      setSourceType(source.conference_name ? "conference" : "arxiv");
+      setConferenceName(source.conference_name ?? "");
       if (source.interests.length > 0 && source.interests[0]) {
         const { id: _id, ...rest } = source.interests[0];
         setInterest({
@@ -97,9 +110,10 @@ export default function SourceForm() {
       citation_filter_enabled: citationFilterEnabled,
       citation_top_multiplier: citationTopMultiplier,
       llm_prompt: llmPrompt || null,
+      conference_name: sourceType === "conference" ? conferenceName || null : null,
       interests: [
         {
-          arxiv_categories: citationFilterEnabled ? "" : interest.arxiv_categories.join(","),
+          arxiv_categories: sourceType === "arxiv" && !citationFilterEnabled ? interest.arxiv_categories.join(",") : "",
           keywords: keywordInput
             .split(",")
             .map((k) => k.trim())
@@ -180,6 +194,34 @@ export default function SourceForm() {
         </fieldset>
 
         <fieldset style={{ marginBottom: "16px", padding: "12px" }}>
+          <legend>ソースタイプ</legend>
+          <label>
+            <input type="radio" name="sourceType" value="arxiv"
+              checked={sourceType === "arxiv"} onChange={() => setSourceType("arxiv")} />
+            {" "}arXiv
+          </label>
+          <label style={{ marginLeft: "16px" }}>
+            <input type="radio" name="sourceType" value="conference"
+              checked={sourceType === "conference"} onChange={() => setSourceType("conference")} />
+            {" "}学会論文
+          </label>
+        </fieldset>
+
+        {sourceType === "conference" && (
+          <fieldset style={{ marginBottom: "16px", padding: "12px" }}>
+            <legend>学会設定</legend>
+            <div>
+              <label>学会名<br />
+                <select value={conferenceName} onChange={(e) => setConferenceName(e.target.value)} required={sourceType === "conference"}>
+                  <option value="">選択してください</option>
+                  {CONFERENCE_OPTIONS.map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </label>
+            </div>
+          </fieldset>
+        )}
+
+        <fieldset style={{ marginBottom: "16px", padding: "12px" }}>
           <legend>スケジュール</legend>
           <div style={{ marginBottom: "8px" }}>
             <label>頻度<br />
@@ -206,35 +248,41 @@ export default function SourceForm() {
               <input type="number" min={1} max={50} value={maxResults} onChange={(e) => setMaxResults(Number(e.target.value))} />
             </label>
           </div>
-          <div style={{ marginBottom: "8px" }}>
-            <label>検索対象期間（日）<br />
-              <input type="number" min={1} value={period} onChange={(e) => setPeriod(Number(e.target.value))} />
-            </label>
-          </div>
-          <div style={{ marginBottom: "8px" }}>
-            <label>
-              <input
-                type="checkbox"
-                checked={citationFilterEnabled}
-                onChange={(e) => setCitationFilterEnabled(e.target.checked)}
-              />
-              {" "}引用数上位を優先する
-            </label>
-          </div>
-          {citationFilterEnabled && (
-            <div style={{ marginBottom: "8px", marginLeft: "20px", padding: "8px", background: "#f9f9f9", borderRadius: "4px" }}>
-              <label>配信件数 ×{" "}
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={citationTopMultiplier}
-                  onChange={(e) => setCitationTopMultiplier(Number(e.target.value))}
-                  style={{ width: "30px" }}
-                />
-                {" "}件の中からランダムに配信する論文を選ぶ
+          {sourceType === "arxiv" && (
+            <div style={{ marginBottom: "8px" }}>
+              <label>検索対象期間（日）<br />
+                <input type="number" min={1} value={period} onChange={(e) => setPeriod(Number(e.target.value))} />
               </label>
             </div>
+          )}
+          {sourceType === "arxiv" && (
+            <>
+              <div style={{ marginBottom: "8px" }}>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={citationFilterEnabled}
+                    onChange={(e) => setCitationFilterEnabled(e.target.checked)}
+                  />
+                  {" "}引用数上位を優先する
+                </label>
+              </div>
+              {citationFilterEnabled && (
+                <div style={{ marginBottom: "8px", marginLeft: "20px", padding: "8px", background: "#f9f9f9", borderRadius: "4px" }}>
+                  <label>配信件数 ×{" "}
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={citationTopMultiplier}
+                      onChange={(e) => setCitationTopMultiplier(Number(e.target.value))}
+                      style={{ width: "30px" }}
+                    />
+                    {" "}件の中からランダムに配信する論文を選ぶ
+                  </label>
+                </div>
+              )}
+            </>
           )}
           <div style={{ marginBottom: "8px" }}>
             <label>要約の追加指示（任意）<br />
@@ -248,7 +296,7 @@ export default function SourceForm() {
           </div>
         </fieldset>
 
-        {!citationFilterEnabled && (
+        {sourceType === "arxiv" && !citationFilterEnabled && (
           <fieldset style={{ marginBottom: "16px", padding: "12px" }}>
             <legend>興味設定</legend>
             <div style={{ marginBottom: "8px" }}>
@@ -311,7 +359,7 @@ export default function SourceForm() {
           </fieldset>
         )}
 
-        {citationFilterEnabled && (
+        {sourceType === "arxiv" && citationFilterEnabled && (
           <fieldset style={{ marginBottom: "16px", padding: "12px" }}>
             <legend>興味設定（引用数フィルタ用）</legend>
             <div style={{ marginBottom: "8px" }}>
@@ -327,6 +375,23 @@ export default function SourceForm() {
                 Semantic Scholar をこのキーワードで検索します（arXiv カテゴリは使用しません）
               </p>
             </div>
+          </fieldset>
+        )}
+
+        {sourceType === "conference" && (
+          <fieldset style={{ marginBottom: "16px", padding: "12px" }}>
+            <legend>フィルタリング設定</legend>
+            <label>キーワード（カンマ区切り）<br />
+              <input
+                value={keywordInput}
+                onChange={(e) => setKeywordInput(e.target.value)}
+                placeholder="例: diffusion,transformer,3DGS"
+                style={{ width: "100%" }}
+              />
+            </label>
+            <p style={{ margin: "4px 0 0", fontSize: "12px", color: "#888" }}>
+              タイトルとアブストラクトでフィルタリングします
+            </p>
           </fieldset>
         )}
 

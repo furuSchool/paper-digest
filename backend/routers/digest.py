@@ -18,6 +18,7 @@ from services import (
     auth_service,
 )
 from services import semantic_scholar_service
+from services import conference_service, figure_service
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/digest", tags=["digest"])
@@ -110,11 +111,7 @@ async def _run_digest(
             source_id=source_id, papers=paper_summaries, doc_url=doc_url
         )
 
-    if not categories and not source.citation_filter_enabled:
-        raise HTTPException(
-            status_code=400, detail="No arXiv categories configured for this source"
-        )
-
+    # 配信済みIDのロード
     delivered_ids: set[str] = set()
     if source.dedup_enabled:
         delivered_result = await db.execute(
@@ -123,110 +120,190 @@ async def _run_digest(
         delivered_ids = set(delivered_result.scalars().all())
         logger.info("配信済みID数: %d件", len(delivered_ids))
 
-    selected: list[arxiv_service.ArxivPaper] = []
-    citation_counts: dict[str, int] = {}
-    use_citation_path = source.citation_filter_enabled and bool(keywords)
+    paper_summaries_result: list[PaperSummary] = []
 
-    if use_citation_path:
+    # ─── 学会論文パス ────────────────────────────────────────────────────────
+    is_conference = bool(source.conference_name)
+
+    if is_conference:
+        conf_name = source.conference_name
         pool_size = source.max_results * source.citation_top_multiplier
         logger.info(
-            "[1/2] Semantic Scholar 検索開始 (keywords=%s, pool=%d)",
+            "[1/2] 学会論文 fetch 開始 (conference=%s, keywords=%s, pool=%d)",
+            conf_name,
             keywords,
             pool_size,
         )
         t0 = time.perf_counter()
         try:
-            citation_pairs = await semantic_scholar_service.search_by_citation(
+            conf_papers = await conference_service.fetch_conference_papers(
+                conference_name=conf_name,
                 keywords=keywords,
-                limit=pool_size,
-                period_days=source.period,
+                max_pool=pool_size,
             )
-            logger.info(
-                "[1/2] Semantic Scholar 完了: %.1f秒 → %d件",
-                time.perf_counter() - t0,
-                len(citation_pairs),
-            )
-
-            # dedup
-            if source.dedup_enabled and delivered_ids:
-                citation_pairs = [
-                    (aid, cnt)
-                    for aid, cnt in citation_pairs
-                    if aid not in delivered_ids
-                ]
-
-            # sample
-            if len(citation_pairs) > source.max_results:
-                citation_pairs = random.sample(citation_pairs, source.max_results)
-
-            citation_counts = {aid: cnt for aid, cnt in citation_pairs}
-            arxiv_ids = [aid for aid, _ in citation_pairs]
-
-            if arxiv_ids:
-                logger.info("[1.5/2] arXiv fetch by IDs (%d件)", len(arxiv_ids))
-                selected = await arxiv_service.fetch_papers_by_ids(arxiv_ids)
-            else:
-                selected = []
-
         except Exception as e:
-            raise HTTPException(status_code=400, detail="Citation filter error")
-
-    if not use_citation_path:
-        if not categories:
-            raise HTTPException(
-                status_code=400, detail="No arXiv categories configured for this source"
-            )
+            raise HTTPException(status_code=400, detail=f"Conference fetch error: {e}")
         logger.info(
-            "[1/2] arXiv fetch 開始 (categories=%s, period=%d日)",
-            categories,
-            source.period,
-        )
-        t0 = time.perf_counter()
-        all_papers = await arxiv_service.fetch_papers(
-            categories=categories,
-            period_days=source.period,
-            keywords=keywords,
-        )
-        logger.info(
-            "[1/2] arXiv fetch 完了: %.1f秒 → %d件",
+            "[1/2] 学会論文 fetch 完了: %.1f秒 → %d件",
             time.perf_counter() - t0,
-            len(all_papers),
+            len(conf_papers),
         )
 
         # dedup
         if source.dedup_enabled and delivered_ids:
-            all_papers = [p for p in all_papers if p.arxiv_id not in delivered_ids]
+            conf_papers = [p for p in conf_papers if p.paper_id not in delivered_ids]
 
         # sample
-        if len(all_papers) <= source.max_results:
-            selected = all_papers
-        else:
-            selected = random.sample(all_papers, source.max_results)
+        if len(conf_papers) > source.max_results:
+            conf_papers = random.sample(conf_papers, source.max_results)
 
-    if not selected:
-        return DigestResult(source_id=source_id, papers=[], doc_url=None)
+        if not conf_papers:
+            return DigestResult(source_id=source_id, papers=[], doc_url=None)
 
-    logger.info("[2/2] LLM 要約開始 (%d件)", len(selected))
-    t2 = time.perf_counter()
-    summaries = await llm_service.summarize_papers(
-        papers=selected,
-        extra_prompt=source.llm_prompt or None,
-    )
-    logger.info("[2/2] LLM 要約完了: %.1f秒", time.perf_counter() - t2)
-
-    paper_summaries = [
-        PaperSummary(
-            arxiv_id=p.arxiv_id,
-            title=p.title,
-            authors=p.authors,
-            abstract=p.abstract,
-            url=p.url,
-            summary_ja=summaries.get(p.arxiv_id, ""),
-            matched_by_keyword=p.matched_by_keyword,
-            citation_count=citation_counts.get(p.arxiv_id),
+        logger.info("[2/2] LLM 要約開始 (%d件)", len(conf_papers))
+        t2 = time.perf_counter()
+        summaries = await llm_service.summarize_papers(
+            papers=conf_papers,
+            extra_prompt=source.llm_prompt or None,
         )
-        for p in selected
-    ]
+        logger.info("[2/2] LLM 要約完了: %.1f秒", time.perf_counter() - t2)
+
+        paper_summaries_result = [
+            PaperSummary(
+                arxiv_id=p.arxiv_id,
+                title=p.title,
+                authors=p.authors,
+                abstract=p.abstract,
+                url=p.url,
+                summary_ja=summaries.get(p.paper_id, ""),
+                matched_by_keyword=True,
+            )
+            for p in conf_papers
+        ]
+
+    else:
+        # ─── arXiv パス ──────────────────────────────────────────────────────
+        selected: list[arxiv_service.ArxivPaper] = []
+        citation_counts: dict[str, int] = {}
+        use_citation_path = source.citation_filter_enabled and bool(keywords)
+
+        if not categories and not source.citation_filter_enabled:
+            raise HTTPException(
+                status_code=400, detail="No arXiv categories configured for this source"
+            )
+
+        if use_citation_path:
+            pool_size = source.max_results * source.citation_top_multiplier
+            logger.info(
+                "[1/2] Semantic Scholar 検索開始 (keywords=%s, pool=%d)",
+                keywords,
+                pool_size,
+            )
+            t0 = time.perf_counter()
+            try:
+                citation_pairs = await semantic_scholar_service.search_by_citation(
+                    keywords=keywords,
+                    limit=pool_size,
+                    period_days=source.period,
+                )
+                logger.info(
+                    "[1/2] Semantic Scholar 完了: %.1f秒 → %d件",
+                    time.perf_counter() - t0,
+                    len(citation_pairs),
+                )
+
+                # dedup
+                if source.dedup_enabled and delivered_ids:
+                    citation_pairs = [
+                        (aid, cnt)
+                        for aid, cnt in citation_pairs
+                        if aid not in delivered_ids
+                    ]
+
+                # sample
+                if len(citation_pairs) > source.max_results:
+                    citation_pairs = random.sample(citation_pairs, source.max_results)
+
+                citation_counts = {aid: cnt for aid, cnt in citation_pairs}
+                arxiv_ids = [aid for aid, _ in citation_pairs]
+
+                if arxiv_ids:
+                    logger.info("[1.5/2] arXiv fetch by IDs (%d件)", len(arxiv_ids))
+                    selected = await arxiv_service.fetch_papers_by_ids(arxiv_ids)
+                else:
+                    selected = []
+
+            except Exception as e:
+                raise HTTPException(status_code=400, detail="Citation filter error")
+
+        if not use_citation_path:
+            if not categories:
+                raise HTTPException(
+                    status_code=400, detail="No arXiv categories configured for this source"
+                )
+            logger.info(
+                "[1/2] arXiv fetch 開始 (categories=%s, period=%d日)",
+                categories,
+                source.period,
+            )
+            t0 = time.perf_counter()
+            all_papers = await arxiv_service.fetch_papers(
+                categories=categories,
+                period_days=source.period,
+                keywords=keywords,
+            )
+            logger.info(
+                "[1/2] arXiv fetch 完了: %.1f秒 → %d件",
+                time.perf_counter() - t0,
+                len(all_papers),
+            )
+
+            # dedup
+            if source.dedup_enabled and delivered_ids:
+                all_papers = [p for p in all_papers if p.arxiv_id not in delivered_ids]
+
+            # sample
+            if len(all_papers) <= source.max_results:
+                selected = all_papers
+            else:
+                selected = random.sample(all_papers, source.max_results)
+
+        if not selected:
+            return DigestResult(source_id=source_id, papers=[], doc_url=None)
+
+        logger.info("[2/2] LLM 要約開始 (%d件)", len(selected))
+        t2 = time.perf_counter()
+        summaries = await llm_service.summarize_papers(
+            papers=selected,
+            extra_prompt=source.llm_prompt or None,
+        )
+        logger.info("[2/2] LLM 要約完了: %.1f秒", time.perf_counter() - t2)
+
+        paper_summaries_result = [
+            PaperSummary(
+                arxiv_id=p.arxiv_id,
+                title=p.title,
+                authors=p.authors,
+                abstract=p.abstract,
+                url=p.url,
+                summary_ja=summaries.get(p.paper_id, ""),
+                matched_by_keyword=p.matched_by_keyword,
+                citation_count=citation_counts.get(p.arxiv_id),
+            )
+            for p in selected
+        ]
+
+    # ─── Figure URL 取得（arXiv ID がある論文のみ）────────────────────────
+    try:
+        figure_urls = await figure_service.fetch_figures(
+            [ps.arxiv_id for ps in paper_summaries_result]
+        )
+        paper_summaries_result = [
+            ps.model_copy(update={"figure_url": fig_url})
+            for ps, fig_url in zip(paper_summaries_result, figure_urls)
+        ]
+    except Exception as e:
+        logger.warning("Figure fetch failed: %s", e)
 
     doc_url = None
 
@@ -238,31 +315,32 @@ async def _run_digest(
         doc_url = await docs_service.create_doc(
             creds=creds,
             description=source.description,
-            papers=paper_summaries,
+            papers=paper_summaries_result,
             folder_id=source.google_drive_folder_id,
         )
         await gmail_service.send_digest_email(
             creds=creds,
             to=source.email_to,
             name=source.name,
-            papers=paper_summaries,
+            papers=paper_summaries_result,
             doc_url=doc_url,
         )
 
         if source.dedup_enabled:
             now = datetime.now(timezone.utc)
-            for ps in paper_summaries:
+            for ps in paper_summaries_result:
+                uid = ps.arxiv_id or ps.url
                 await db.execute(
                     text(
                         "INSERT INTO delivered_papers "
                         "(source_id, arxiv_id, delivered_at) VALUES (:sid, :aid, :dt) "
                         "ON CONFLICT DO NOTHING"
                     ),
-                    {"sid": source_id, "aid": ps.arxiv_id, "dt": now},
+                    {"sid": source_id, "aid": uid, "dt": now},
                 )
             await db.commit()
 
-    return DigestResult(source_id=source_id, papers=paper_summaries, doc_url=doc_url)
+    return DigestResult(source_id=source_id, papers=paper_summaries_result, doc_url=doc_url)
 
 
 @router.post("/preview/{source_id}", response_model=DigestResult)

@@ -21,6 +21,7 @@ export interface Source {
   citation_filter_enabled: boolean;
   citation_top_multiplier: number;
   llm_prompt: string | null;
+  conference_name: string | null;
   created_at: string;
   interests: SourceInterest[];
 }

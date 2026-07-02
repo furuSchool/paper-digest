@@ -38,6 +38,7 @@ class SourceBase(BaseModel):
     citation_filter_enabled: bool = False
     citation_top_multiplier: int = 5
     llm_prompt: str | None = None
+    conference_name: str | None = None
 
 
 class SourceCreate(SourceBase):
@@ -69,7 +70,7 @@ class GoogleTokenStatus(BaseModel):
 
 
 class PaperSummary(BaseModel):
-    arxiv_id: str
+    arxiv_id: str | None = None
     title: str
     authors: list[str]
     abstract: str
@@ -77,6 +78,7 @@ class PaperSummary(BaseModel):
     summary_ja: str
     matched_by_keyword: bool = False
     citation_count: int | None = None  # 引用数フィルタ使用時のみ設定
+    figure_url: str | None = None
 
 
 class DigestResult(BaseModel):

@@ -28,6 +28,10 @@ class ArxivPaper:
     categories: list[str]
     matched_by_keyword: bool = field(default=False)
 
+    @property
+    def paper_id(self) -> str:
+        return self.arxiv_id
+
 
 def _normalize_arxiv_id(arxiv_id: str) -> str:
     return re.sub(r"v\d+$", "", arxiv_id)
@@ -97,7 +101,7 @@ async def fetch_papers(
     search = arxiv.Search(
         query=query,
         max_results=MAX_PAPERS_PER_QUERY,
-        sort_by=arxiv.SortCriterion.SubmittedDate,
+        sort_by=arxiv.SortCriterion.Relevance,
         sort_order=arxiv.SortOrder.Descending,
     )
 
