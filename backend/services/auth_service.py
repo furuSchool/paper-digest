@@ -84,6 +84,12 @@ async def get_credentials(db: AsyncSession) -> Credentials | None:
     if not token:
         return None
 
+    # google-auth の _helpers.utcnow() はタイムゾーンなし datetime を返すため、
+    # expiry もタイムゾーンなし UTC に揃えないと比較で TypeError になる
+    expiry = token.token_expiry
+    if expiry is not None and expiry.tzinfo is not None:
+        expiry = expiry.replace(tzinfo=None)
+
     creds = Credentials(
         token=token.access_token,
         refresh_token=token.refresh_token,
@@ -91,7 +97,7 @@ async def get_credentials(db: AsyncSession) -> Credentials | None:
         client_id=os.getenv("GOOGLE_CLIENT_ID"),
         client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
         scopes=SCOPES,
-        expiry=token.token_expiry,
+        expiry=expiry,
     )
 
     if (creds.expired or not creds.valid) and creds.refresh_token:
