@@ -192,7 +192,7 @@ async def _fetch_cvf_listing(key: str, client: httpx.AsyncClient) -> list[dict]:
         dd = dt.find_next_sibling("dd")
         authors: list[str] = []
         arxiv_url: str | None = None
-        paper_url = abstract_url or f"https://openaccess.thecvf.com/{key}"
+        pdf_href: str | None = None
 
         if dd:
             author_parts: list[str] = []
@@ -202,6 +202,8 @@ async def _fetch_cvf_listing(key: str, client: httpx.AsyncClient) -> list[dict]:
                     link_text = child.get_text(strip=True).lower()
                     if "arxiv" in link_text or "arxiv.org" in link_href:
                         arxiv_url = link_href
+                    elif "pdf" in link_text and ".pdf" in link_href and "supp" not in link_text:
+                        pdf_href = link_href
                 elif hasattr(child, "string") and child.string:
                     t = str(child).strip().strip("[],")
                     if t and "pdf" not in t.lower() and "supp" not in t.lower():
@@ -215,6 +217,17 @@ async def _fetch_cvf_listing(key: str, client: httpx.AsyncClient) -> list[dict]:
             if m:
                 arxiv_id = m.group(1)
 
+        pdf_url: str | None = None
+        if pdf_href:
+            pdf_url = urljoin("https://openaccess.thecvf.com", pdf_href)
+
+        if arxiv_id:
+            paper_url = f"https://arxiv.org/abs/{arxiv_id}"
+        elif pdf_url:
+            paper_url = pdf_url
+        else:
+            paper_url = abstract_url or f"https://openaccess.thecvf.com/{key}"
+
         raw.append(
             {
                 "title": title,
@@ -222,6 +235,7 @@ async def _fetch_cvf_listing(key: str, client: httpx.AsyncClient) -> list[dict]:
                 "abstract_url": abstract_url,
                 "url": paper_url,
                 "arxiv_id": arxiv_id,
+                "pdf_url": pdf_url,
             }
         )
 

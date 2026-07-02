@@ -27,7 +27,10 @@ def get_temp_figure(uid: str) -> bytes | None:
 
 
 def _backend_url() -> str:
-    return os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
+    return (
+        os.getenv("RENDER_EXTERNAL_URL")
+        or os.getenv("BACKEND_URL", "http://localhost:8000")
+    ).rstrip("/")
 
 
 # ─── 変換ユーティリティ ──────────────────────────────────────────────────────
@@ -148,47 +151,54 @@ async def _fetch_pdf_page1_bytes(
 
 # ─── 公開 API ────────────────────────────────────────────────────────────────
 
-async def fetch_figure_url(arxiv_id: str | None) -> str | None:
+async def fetch_figure_url(arxiv_id: str | None, paper_url: str | None = None) -> str | None:
     """プレビュー用: arXiv HTML の figure URL、なければ PDF URL を返す。"""
-    if not arxiv_id:
-        return None
+    if arxiv_id:
+        async with _SEMAPHORE:
+            try:
+                async with httpx.AsyncClient(
+                    timeout=30,
+                    follow_redirects=True,
+                    headers={"User-Agent": "paper-digest-bot/1.0"},
+                ) as client:
+                    resp = await client.get(f"https://arxiv.org/html/{arxiv_id}")
+                    if resp.status_code == 200 and "html" in resp.headers.get("content-type", ""):
+                        from bs4 import BeautifulSoup
+                        url = _find_figure_url(BeautifulSoup(resp.text, "html.parser"), str(resp.url))
+                        if url:
+                            return url
+            except Exception as e:
+                logger.debug("preview figure fetch failed for %s: %s", arxiv_id, e)
+        return f"https://arxiv.org/pdf/{arxiv_id}"
 
-    async with _SEMAPHORE:
-        try:
-            async with httpx.AsyncClient(
-                timeout=30,
-                follow_redirects=True,
-                headers={"User-Agent": "paper-digest-bot/1.0"},
-            ) as client:
-                resp = await client.get(f"https://arxiv.org/html/{arxiv_id}")
-                if resp.status_code == 200 and "html" in resp.headers.get("content-type", ""):
-                    from bs4 import BeautifulSoup
-                    url = _find_figure_url(BeautifulSoup(resp.text, "html.parser"), str(resp.url))
-                    if url:
-                        return url
-        except Exception as e:
-            logger.debug("preview figure fetch failed for %s: %s", arxiv_id, e)
+    if paper_url and paper_url.lower().endswith(".pdf"):
+        return paper_url
 
-    return f"https://arxiv.org/pdf/{arxiv_id}"
+    return None
 
 
-async def fetch_figures(arxiv_ids: list[str | None]) -> list[str | None]:
+async def fetch_figures(papers: list[tuple[str | None, str | None]]) -> list[str | None]:
     """複数論文の figure URL をまとめて取得する（プレビュー用）。"""
-    return list(await asyncio.gather(*[fetch_figure_url(aid) for aid in arxiv_ids]))
+    return list(await asyncio.gather(*[fetch_figure_url(aid, url) for aid, url in papers]))
 
 
-async def prepare_figure_for_embed(arxiv_id: str | None) -> tuple[str, bool] | None:
+async def prepare_figure_for_embed(
+    arxiv_id: str | None, paper_url: str | None = None
+) -> tuple[str, bool] | None:
     """
     配信用: figure を PNG bytes にして一時ストアに保存し、
     バックエンドの一時 URL を返す。Drive は使用しない。
 
+    arxiv_id がある場合は arXiv HTML → arXiv PDF の順で試みる。
+    arxiv_id がなく paper_url が .pdf の場合はそのPDFの1ページ目を使う。
+
     戻り値: (embed_url, email_safe)
       embed_url  → insertInlineImage に渡す URL（バックエンド一時 URL）
-      email_safe → True ならメール <img> にも使える（直接 PNG/JPG URL）
+      email_safe → True ならメール <img> にも使える
 
     None なら figure なし。
     """
-    if not arxiv_id:
+    if not arxiv_id and not paper_url:
         return None
 
     async with _SEMAPHORE:
@@ -198,38 +208,57 @@ async def prepare_figure_for_embed(arxiv_id: str | None) -> tuple[str, bool] | N
                 follow_redirects=True,
                 headers={"User-Agent": "paper-digest-bot/1.0"},
             ) as client:
-                # 1. arXiv HTML の figure を試みる
-                html_result = await _fetch_html_figure_bytes(arxiv_id, client)
-                if html_result:
-                    png_bytes, _is_raster = html_result
-                    uid = store_temp_figure(png_bytes)
-                    url = f"{_backend_url()}/figure/temp/{uid}"
-                    logger.info("HTML figure prepared for %s: %s", arxiv_id, url)
-                    return url, False  # バックエンド一時 URL はメールに不向き
+                if arxiv_id:
+                    # 1. arXiv HTML の figure を試みる
+                    html_result = await _fetch_html_figure_bytes(arxiv_id, client)
+                    if html_result:
+                        png_bytes, _is_raster = html_result
+                        uid = store_temp_figure(png_bytes)
+                        url = f"{_backend_url()}/figure/temp/{uid}"
+                        logger.info("HTML figure prepared for %s: %s", arxiv_id, url)
+                        return url, False
 
-                # 2. PDF 1ページ目フォールバック
-                logger.info("No HTML figure for %s, falling back to PDF page 1", arxiv_id)
-                pdf_png = await _fetch_pdf_page1_bytes(arxiv_id, client)
-                if pdf_png:
-                    uid = store_temp_figure(pdf_png)
-                    url = f"{_backend_url()}/figure/temp/{uid}"
-                    logger.info("PDF page 1 prepared for %s: %s", arxiv_id, url)
-                    return url, False
+                    # 2. arXiv PDF 1ページ目フォールバック
+                    logger.info("No HTML figure for %s, falling back to PDF page 1", arxiv_id)
+                    pdf_png = await _fetch_pdf_page1_bytes(arxiv_id, client)
+                    if pdf_png:
+                        uid = store_temp_figure(pdf_png)
+                        url = f"{_backend_url()}/figure/temp/{uid}"
+                        logger.info("PDF page 1 prepared for %s: %s", arxiv_id, url)
+                        return url, False
+
+                # 3. 非arXiv論文(CVF等): paper_urlがPDFならその1ページ目を使う
+                if paper_url and paper_url.lower().endswith(".pdf"):
+                    result = await _download(paper_url, client)
+                    if result:
+                        pdf_bytes, _ = result
+                        png = await asyncio.get_running_loop().run_in_executor(
+                            None, _to_png, pdf_bytes, "pdf"
+                        )
+                        if png:
+                            uid = store_temp_figure(png)
+                            url = f"{_backend_url()}/figure/temp/{uid}"
+                            logger.info("CVF PDF figure prepared for %s: %s", paper_url, url)
+                            return url, False
 
         except Exception as e:
-            logger.warning("prepare_figure_for_embed failed for %s: %s", arxiv_id, e)
+            logger.warning(
+                "prepare_figure_for_embed failed for arxiv=%s url=%s: %s",
+                arxiv_id, paper_url, e,
+            )
 
     return None
 
 
 async def prepare_figures_for_embed(
-    arxiv_ids: list[str | None],
+    papers: list[tuple[str | None, str | None]],
 ) -> list[str | None]:
     """
     複数論文の figure をまとめて準備する（配信用）。
+    papers: [(arxiv_id, paper_url), ...] のリスト。
     戻り値: 各論文の embed_url リスト（取得失敗は None）。
     """
     results = await asyncio.gather(
-        *[prepare_figure_for_embed(aid) for aid in arxiv_ids]
+        *[prepare_figure_for_embed(arxiv_id, paper_url) for arxiv_id, paper_url in papers]
     )
     return [r[0] if r else None for r in results]

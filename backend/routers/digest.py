@@ -305,8 +305,8 @@ async def _run_digest(
 
         # Figure を PNG 化してバックエンド一時エンドポイントに保存
         try:
-            arxiv_ids = [ps.arxiv_id for ps in paper_summaries_result]
-            figure_urls = await figure_service.prepare_figures_for_embed(arxiv_ids)
+            figure_pairs = [(ps.arxiv_id, ps.url) for ps in paper_summaries_result]
+            figure_urls = await figure_service.prepare_figures_for_embed(figure_pairs)
             paper_summaries_result = [
                 ps.model_copy(update={"figure_url": fig_url})
                 for ps, fig_url in zip(paper_summaries_result, figure_urls)
@@ -335,8 +335,8 @@ async def _run_digest(
     else:
         # プレビュー: Drive アップロードなし、生 URL（SVG 含む）を取得するだけ
         try:
-            arxiv_ids = [ps.arxiv_id for ps in paper_summaries_result]
-            figure_urls = await figure_service.fetch_figures(arxiv_ids)
+            figure_pairs = [(ps.arxiv_id, ps.url) for ps in paper_summaries_result]
+            figure_urls = await figure_service.fetch_figures(figure_pairs)
             paper_summaries_result = [
                 ps.model_copy(update={"figure_url": fig_url})
                 for ps, fig_url in zip(paper_summaries_result, figure_urls)
