@@ -116,8 +116,10 @@ async def query_conference_papers(
             for kw in keywords
         ]
         stmt = stmt.where(or_(*kw_conditions))
+        stmt = stmt.limit(max_pool)
+    # キーワードなしの場合は LIMIT を掛けない
+    # → 全件を返し、呼び出し側 (digest.py) の random.sample で件数を絞る
 
-    stmt = stmt.limit(max_pool)
     result = await db.execute(stmt)
     rows = result.scalars().all()
 

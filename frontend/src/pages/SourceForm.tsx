@@ -154,13 +154,20 @@ export default function SourceForm() {
     if (!conferenceName) return;
     setSyncing(true);
     try {
-      const result = await conferenceApi.sync(conferenceName);
-      alert(`同期完了: ${result.synced_count} 件`);
-      const status = await conferenceApi.status(conferenceName);
-      setConfStatus(status);
+      await conferenceApi.sync(conferenceName);
+      // バックグラウンド同期なので完了まで 5 秒おきにポーリング
+      const poll = async () => {
+        const status = await conferenceApi.status(conferenceName);
+        setConfStatus(status);
+        if (status.is_syncing) {
+          setTimeout(poll, 5000);
+        } else {
+          setSyncing(false);
+        }
+      };
+      setTimeout(poll, 3000);
     } catch (e: unknown) {
       alert(e instanceof Error ? e.message : "同期に失敗しました");
-    } finally {
       setSyncing(false);
     }
   };
@@ -255,6 +262,10 @@ export default function SourceForm() {
                 <div style={{ fontSize: "13px", marginBottom: "6px" }}>
                   {confStatus === null ? (
                     <span style={{ color: "#888" }}>同期状況を確認中...</span>
+                  ) : confStatus.is_syncing ? (
+                    <span style={{ color: "#a60" }}>
+                      同期中... {confStatus.paper_count > 0 ? `（現在 ${confStatus.paper_count.toLocaleString()} 件保存済み）` : ""}
+                    </span>
                   ) : confStatus.paper_count === 0 ? (
                     <span style={{ color: "#c00" }}>未同期（同期が必要です）</span>
                   ) : (

@@ -4,16 +4,17 @@ export interface ConferenceStatus {
   conference_name: string;
   paper_count: number;
   last_synced_at: string | null;
+  is_syncing: boolean;
 }
 
-export interface SyncResult {
+export interface SyncStarted {
   conference_name: string;
-  synced_count: number;
+  status: "started" | "already_running";
 }
 
 export const conferenceApi = {
   status: (name: string): Promise<ConferenceStatus> =>
     api.get(`/conference/status/${name}`),
-  sync: (name: string): Promise<SyncResult> =>
+  sync: (name: string): Promise<SyncStarted> =>
     api.post(`/conference/sync/${name}`),
 };
