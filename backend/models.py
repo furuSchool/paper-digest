@@ -77,6 +77,24 @@ class DeliveredPaper(Base):
     source: Mapped["Source"] = relationship("Source", back_populates="delivered_papers")
 
 
+class ConferencePaperCache(Base):
+    __tablename__ = "conference_papers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    conference_name: Mapped[str] = mapped_column(Text, nullable=False, index=True)
+    paper_id: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    abstract: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    authors: Mapped[str] = mapped_column(Text, nullable=False, default="[]")  # JSON
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    arxiv_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("conference_name", "paper_id", name="uq_conference_paper"),
+    )
+
+
 class GoogleToken(Base):
     __tablename__ = "google_tokens"
 

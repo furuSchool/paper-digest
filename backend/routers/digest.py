@@ -129,20 +129,23 @@ async def _run_digest(
         conf_name = source.conference_name
         pool_size = source.max_results * source.citation_top_multiplier
         logger.info(
-            "[1/2] 学会論文 fetch 開始 (conference=%s, keywords=%s, pool=%d)",
+            "[1/2] 学会論文 DB クエリ (conference=%s, keywords=%s, pool=%d)",
             conf_name,
             keywords,
             pool_size,
         )
         t0 = time.perf_counter()
         try:
-            conf_papers = await conference_service.fetch_conference_papers(
+            conf_papers = await conference_service.query_conference_papers(
                 conference_name=conf_name,
                 keywords=keywords,
                 max_pool=pool_size,
+                db=db,
             )
+        except RuntimeError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Conference fetch error: {e}")
+            raise HTTPException(status_code=500, detail=f"Conference query error: {e}")
         logger.info(
             "[1/2] 学会論文 fetch 完了: %.1f秒 → %d件",
             time.perf_counter() - t0,
@@ -293,24 +296,28 @@ async def _run_digest(
             for p in selected
         ]
 
-    # ─── Figure URL 取得（arXiv ID がある論文のみ）────────────────────────
-    try:
-        figure_urls = await figure_service.fetch_figures(
-            [ps.arxiv_id for ps in paper_summaries_result]
-        )
-        paper_summaries_result = [
-            ps.model_copy(update={"figure_url": fig_url})
-            for ps, fig_url in zip(paper_summaries_result, figure_urls)
-        ]
-    except Exception as e:
-        logger.warning("Figure fetch failed: %s", e)
-
     doc_url = None
 
     if send:
         creds = await auth_service.get_credentials(db)
         if not creds:
             raise HTTPException(status_code=401, detail="Google not authenticated")
+
+        # Figure を Drive にアップロード（SVG→PNG 変換含む）
+        try:
+            arxiv_ids = [ps.arxiv_id for ps in paper_summaries_result]
+            figure_urls = await figure_service.fetch_and_upload_figures(arxiv_ids, creds)
+            paper_summaries_result = [
+                ps.model_copy(update={"figure_url": fig_url})
+                for ps, fig_url in zip(paper_summaries_result, figure_urls)
+            ]
+            logger.info(
+                "Figure upload 完了: %d/%d 件取得",
+                sum(1 for u in figure_urls if u),
+                len(figure_urls),
+            )
+        except Exception as e:
+            logger.warning("Figure upload failed, continuing without figures: %s", e)
 
         doc_url = await docs_service.create_doc(
             creds=creds,
@@ -325,6 +332,17 @@ async def _run_digest(
             papers=paper_summaries_result,
             doc_url=doc_url,
         )
+    else:
+        # プレビュー: Drive アップロードなし、生 URL（SVG 含む）を取得するだけ
+        try:
+            arxiv_ids = [ps.arxiv_id for ps in paper_summaries_result]
+            figure_urls = await figure_service.fetch_figures(arxiv_ids)
+            paper_summaries_result = [
+                ps.model_copy(update={"figure_url": fig_url})
+                for ps, fig_url in zip(paper_summaries_result, figure_urls)
+            ]
+        except Exception as e:
+            logger.warning("Figure fetch (preview) failed: %s", e)
 
         if source.dedup_enabled:
             now = datetime.now(timezone.utc)

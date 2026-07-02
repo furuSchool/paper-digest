@@ -1,13 +1,16 @@
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from urllib.parse import urljoin
 import httpx
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
 
-# 学会設定: CVF は openaccess.thecvf.com、OpenReview は api2.openreview.net
 CONFERENCE_CONFIGS: dict[str, dict] = {
     "CVPR2026": {"type": "cvf", "key": "CVPR2026"},
     "CVPR2025": {"type": "cvf", "key": "CVPR2025"},
@@ -30,164 +33,264 @@ _TIMEOUT = 60.0
 
 @dataclass
 class ConferencePaper:
-    paper_id: str      # URL or OpenReview ID (unique identifier)
+    paper_id: str
     title: str
     authors: list[str]
     abstract: str
     url: str
-    arxiv_id: str | None = None  # arXiv ID if available
+    arxiv_id: str | None = None
 
 
-def _keyword_match(text: str, keywords: list[str]) -> bool:
-    t = text.lower()
-    return any(kw.lower() in t for kw in keywords)
+# ─── DB 操作 ────────────────────────────────────────────────────────────────
 
+async def sync_conference_papers(conference_name: str, db: AsyncSession) -> int:
+    """学会の全論文を取得して DB にキャッシュする。登録件数を返す。"""
+    from models import ConferencePaperCache
 
-async def fetch_conference_papers(
-    conference_name: str,
-    keywords: list[str],
-    max_pool: int = 300,
-) -> list[ConferencePaper]:
-    """学会論文をキーワードでフィルタリングして返す。"""
     config = CONFERENCE_CONFIGS.get(conference_name)
     if not config:
         raise RuntimeError(f"Unknown conference: {conference_name}")
 
     if config["type"] == "cvf":
-        return await _fetch_cvf(config["key"], keywords, max_pool)
+        papers = await _fetch_all_cvf(config["key"])
     else:
-        return await _fetch_openreview(config["venue"], keywords, max_pool)
+        papers = await _fetch_all_openreview(config["venue"])
+
+    now = datetime.now(timezone.utc)
+    upsert_sql = text("""
+        INSERT INTO conference_papers
+            (conference_name, paper_id, title, abstract, authors, url, arxiv_id, synced_at)
+        VALUES
+            (:conf, :pid, :title, :abstract, :authors, :url, :arxiv_id, :synced_at)
+        ON CONFLICT(conference_name, paper_id) DO UPDATE SET
+            title      = excluded.title,
+            abstract   = excluded.abstract,
+            authors    = excluded.authors,
+            url        = excluded.url,
+            arxiv_id   = excluded.arxiv_id,
+            synced_at  = excluded.synced_at
+    """)
+
+    batch_size = 100
+    for i in range(0, len(papers), batch_size):
+        batch = papers[i : i + batch_size]
+        for p in batch:
+            await db.execute(
+                upsert_sql,
+                {
+                    "conf": conference_name,
+                    "pid": p.paper_id,
+                    "title": p.title,
+                    "abstract": p.abstract,
+                    "authors": json.dumps(p.authors, ensure_ascii=False),
+                    "url": p.url,
+                    "arxiv_id": p.arxiv_id,
+                    "synced_at": now,
+                },
+            )
+        await db.commit()
+
+    logger.info("Synced %d papers for %s", len(papers), conference_name)
+    return len(papers)
 
 
-# ─── CVF (openaccess.thecvf.com) ───────────────────────────────────────────
+async def query_conference_papers(
+    conference_name: str,
+    keywords: list[str],
+    max_pool: int,
+    db: AsyncSession,
+) -> list[ConferencePaper]:
+    """DB からキーワードで論文を検索する。未同期の場合は RuntimeError。"""
+    from models import ConferencePaperCache
 
-async def _fetch_cvf(key: str, keywords: list[str], max_pool: int) -> list[ConferencePaper]:
+    stmt = select(ConferencePaperCache).where(
+        ConferencePaperCache.conference_name == conference_name
+    )
+
+    if keywords:
+        kw_conditions = [
+            or_(
+                ConferencePaperCache.title.ilike(f"%{kw}%"),
+                ConferencePaperCache.abstract.ilike(f"%{kw}%"),
+            )
+            for kw in keywords
+        ]
+        stmt = stmt.where(or_(*kw_conditions))
+
+    stmt = stmt.limit(max_pool)
+    result = await db.execute(stmt)
+    rows = result.scalars().all()
+
+    if not rows:
+        count_result = await db.execute(
+            select(func.count()).where(
+                ConferencePaperCache.conference_name == conference_name
+            )
+        )
+        total = count_result.scalar_one()
+        if total == 0:
+            raise RuntimeError(
+                f"{conference_name} の論文が同期されていません。"
+                "ソース設定の「同期する」ボタンを押してください。"
+            )
+
+    return [
+        ConferencePaper(
+            paper_id=row.paper_id,
+            title=row.title,
+            authors=json.loads(row.authors) if row.authors else [],
+            abstract=row.abstract,
+            url=row.url,
+            arxiv_id=row.arxiv_id,
+        )
+        for row in rows
+    ]
+
+
+async def get_sync_status(
+    conference_name: str, db: AsyncSession
+) -> tuple[int, datetime | None]:
+    """(paper_count, last_synced_at) を返す。"""
+    from models import ConferencePaperCache
+
+    result = await db.execute(
+        select(
+            func.count(ConferencePaperCache.id),
+            func.max(ConferencePaperCache.synced_at),
+        ).where(ConferencePaperCache.conference_name == conference_name)
+    )
+    count, last_synced = result.one()
+    return (count or 0, last_synced)
+
+
+# ─── CVF スクレイピング ──────────────────────────────────────────────────────
+
+async def _fetch_cvf_listing(key: str, client: httpx.AsyncClient) -> list[dict]:
+    """CVF メインページから全論文のメタ情報を取得する（abstract 未取得）。"""
     from bs4 import BeautifulSoup
 
-    base_url = f"https://openaccess.thecvf.com/{key}"
-    async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS, follow_redirects=True) as client:
-        resp = await client.get(base_url)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+    resp = await client.get(f"https://openaccess.thecvf.com/{key}")
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-        # Parse listing: dt.ptitle (title + link to abstract page), dd (authors)
-        raw: list[dict] = []
-        for dt in soup.find_all("dt", class_="ptitle"):
-            a = dt.find("a")
-            if not a:
-                continue
-            title = a.get_text(strip=True)
-            href = a.get("href", "")
-            abstract_url = urljoin("https://openaccess.thecvf.com", href) if href else None
+    raw: list[dict] = []
+    for dt in soup.find_all("dt", class_="ptitle"):
+        a = dt.find("a")
+        if not a:
+            continue
+        title = a.get_text(strip=True)
+        href = a.get("href", "")
+        abstract_url = urljoin("https://openaccess.thecvf.com", href) if href else None
 
-            dd = dt.find_next_sibling("dd")
-            authors: list[str] = []
-            arxiv_url: str | None = None
-            paper_url = abstract_url or base_url
+        dd = dt.find_next_sibling("dd")
+        authors: list[str] = []
+        arxiv_url: str | None = None
+        paper_url = abstract_url or f"https://openaccess.thecvf.com/{key}"
 
-            if dd:
-                # Author text: text nodes before first link
-                author_parts = []
-                for child in dd.children:
-                    if hasattr(child, "name") and child.name == "a":
-                        link_href = child.get("href", "")
-                        link_text = child.get_text(strip=True).lower()
-                        if "arxiv" in link_text or "arxiv.org" in link_href:
-                            arxiv_url = link_href
-                    elif hasattr(child, "string") and child.string:
-                        text = str(child).strip().strip("[],")
-                        if text and "pdf" not in text.lower() and "supp" not in text.lower():
-                            author_parts.append(text)
-                author_str = " ".join(author_parts)
-                authors = [a.strip() for a in re.split(r",\s*", author_str) if a.strip()]
+        if dd:
+            author_parts: list[str] = []
+            for child in dd.children:
+                if hasattr(child, "name") and child.name == "a":
+                    link_href = child.get("href", "")
+                    link_text = child.get_text(strip=True).lower()
+                    if "arxiv" in link_text or "arxiv.org" in link_href:
+                        arxiv_url = link_href
+                elif hasattr(child, "string") and child.string:
+                    t = str(child).strip().strip("[],")
+                    if t and "pdf" not in t.lower() and "supp" not in t.lower():
+                        author_parts.append(t)
+            author_str = " ".join(author_parts)
+            authors = [a.strip() for a in re.split(r",\s*", author_str) if a.strip()]
 
-            arxiv_id: str | None = None
-            if arxiv_url:
-                m = re.search(r"abs/(\d{4}\.\d+)", arxiv_url)
-                if m:
-                    arxiv_id = m.group(1)
+        arxiv_id: str | None = None
+        if arxiv_url:
+            m = re.search(r"abs/(\d{4}\.\d+)", arxiv_url)
+            if m:
+                arxiv_id = m.group(1)
 
-            raw.append({
+        raw.append(
+            {
                 "title": title,
                 "authors": authors,
                 "abstract_url": abstract_url,
                 "url": paper_url,
                 "arxiv_id": arxiv_id,
-            })
+            }
+        )
 
-        logger.info("CVF %s: %d papers parsed from listing", key, len(raw))
+    logger.info("CVF %s: %d papers in listing", key, len(raw))
+    return raw
 
-        if not keywords:
-            return [
-                ConferencePaper(
-                    paper_id=p["url"],
-                    title=p["title"],
-                    authors=p["authors"],
-                    abstract="",
-                    url=p["url"],
-                    arxiv_id=p["arxiv_id"],
-                )
-                for p in raw[:max_pool]
-            ]
 
-        # Title filter first
-        title_matched = [p for p in raw if _keyword_match(p["title"], keywords)]
-        logger.info("CVF %s: %d papers match keywords in title", key, len(title_matched))
+async def _fetch_cvf_abstract(
+    p: dict, client: httpx.AsyncClient, sem: asyncio.Semaphore
+) -> str:
+    """CVF の論文 abstract ページから abstract テキストを取得する。"""
+    from bs4 import BeautifulSoup
 
-        # Fetch abstracts for title-matched papers (up to 200)
-        sem = asyncio.Semaphore(10)
-
-        async def fetch_abstract(p: dict) -> str:
-            if not p["abstract_url"]:
+    if not p.get("abstract_url"):
+        return ""
+    async with sem:
+        try:
+            r = await client.get(p["abstract_url"], timeout=20)
+            if r.status_code != 200:
                 return ""
-            async with sem:
-                try:
-                    r = await client.get(p["abstract_url"], timeout=20)
-                    if r.status_code != 200:
-                        return ""
-                    ab_soup = BeautifulSoup(r.text, "html.parser")
-                    el = ab_soup.find(id="abstract") or ab_soup.find("div", class_="abstract")
-                    return el.get_text(strip=True) if el else ""
-                except Exception:
-                    return ""
-
-        to_fetch = title_matched[:200]
-        abstracts = await asyncio.gather(*[fetch_abstract(p) for p in to_fetch])
-
-        results: list[ConferencePaper] = []
-        for p, abstract in zip(to_fetch, abstracts):
-            if _keyword_match(p["title"], keywords) or _keyword_match(abstract, keywords):
-                results.append(ConferencePaper(
-                    paper_id=p["url"],
-                    title=p["title"],
-                    authors=p["authors"],
-                    abstract=abstract,
-                    url=p["url"],
-                    arxiv_id=p["arxiv_id"],
-                ))
-
-        logger.info("CVF %s: %d papers after title+abstract filter", key, len(results))
-        return results[:max_pool]
+            soup = BeautifulSoup(r.text, "html.parser")
+            el = soup.find(id="abstract") or soup.find("div", class_="abstract")
+            return el.get_text(strip=True) if el else ""
+        except Exception:
+            return ""
 
 
-# ─── OpenReview ─────────────────────────────────────────────────────────────
+async def _fetch_all_cvf(key: str) -> list[ConferencePaper]:
+    """CVF の全論文（タイトル + abstract）を取得する。"""
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT, headers=_HEADERS, follow_redirects=True
+    ) as client:
+        raw = await _fetch_cvf_listing(key, client)
+        sem = asyncio.Semaphore(10)
+        abstracts = await asyncio.gather(
+            *[_fetch_cvf_abstract(p, client, sem) for p in raw]
+        )
 
-async def _fetch_openreview(venue: str, keywords: list[str], max_pool: int) -> list[ConferencePaper]:
-    """OpenReview v2 API でペーパーを取得してキーワードフィルタリングする。"""
-    results: list[ConferencePaper] = []
+    papers = [
+        ConferencePaper(
+            paper_id=p["url"],
+            title=p["title"],
+            authors=p["authors"],
+            abstract=abstract,
+            url=p["url"],
+            arxiv_id=p["arxiv_id"],
+        )
+        for p, abstract in zip(raw, abstracts)
+    ]
+    logger.info("CVF %s: fetched %d papers with abstracts", key, len(papers))
+    return papers
+
+
+# ─── OpenReview API ──────────────────────────────────────────────────────────
+
+def _openreview_val(content: dict, field: str) -> str | list:
+    v = content.get(field, {})
+    if isinstance(v, dict):
+        return v.get("value", "")
+    return v or ""
+
+
+async def _fetch_all_openreview(venue: str) -> list[ConferencePaper]:
+    """OpenReview v2 API から全論文を取得する（キーワードフィルタなし）。"""
+    papers: list[ConferencePaper] = []
     offset = 0
     limit = 1000
 
     async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
         while True:
-            params = {
-                "content.venueid": venue,
-                "offset": offset,
-                "limit": limit,
-            }
-            resp = await client.get("https://api2.openreview.net/notes", params=params)
+            resp = await client.get(
+                "https://api2.openreview.net/notes",
+                params={"content.venueid": venue, "offset": offset, "limit": limit},
+            )
             if resp.status_code != 200:
-                logger.warning("OpenReview API returned %d for %s", resp.status_code, venue)
+                logger.warning("OpenReview API %d for %s", resp.status_code, venue)
                 break
 
             data = resp.json()
@@ -197,54 +300,42 @@ async def _fetch_openreview(venue: str, keywords: list[str], max_pool: int) -> l
 
             for note in notes:
                 content = note.get("content", {})
-
-                def _val(field: str) -> str | list:
-                    v = content.get(field, {})
-                    if isinstance(v, dict):
-                        return v.get("value", "")
-                    return v or ""
-
-                title = _val("title")
-                abstract = _val("abstract")
-                authors_raw = _val("authors")
-                authors: list[str] = authors_raw if isinstance(authors_raw, list) else [str(authors_raw)]
+                title = _openreview_val(content, "title")
+                abstract = _openreview_val(content, "abstract")
+                authors_raw = _openreview_val(content, "authors")
+                authors: list[str] = (
+                    authors_raw if isinstance(authors_raw, list) else [str(authors_raw)]
+                )
 
                 if not title:
-                    continue
-
-                # キーワードフィルタ（指定なし or タイトル/アブスト一致）
-                if keywords and not (_keyword_match(str(title), keywords) or _keyword_match(str(abstract), keywords)):
                     continue
 
                 paper_id = note.get("id", "")
                 url = f"https://openreview.net/forum?id={paper_id}" if paper_id else ""
 
-                # arXiv ID があれば取得
                 arxiv_id: str | None = None
-                for key_name in ("_bibtex", "code", "paper_link"):
-                    val = str(content.get(key_name, {}).get("value", ""))
+                for field_name in ("_bibtex", "code", "paper_link"):
+                    val = str(content.get(field_name, {}).get("value", ""))
                     m = re.search(r"arxiv\.org/abs/(\d{4}\.\d+)", val, re.IGNORECASE)
                     if m:
                         arxiv_id = m.group(1)
                         break
 
-                results.append(ConferencePaper(
-                    paper_id=paper_id or url,
-                    title=str(title),
-                    authors=authors,
-                    abstract=str(abstract),
-                    url=url,
-                    arxiv_id=arxiv_id,
-                ))
-
-                if len(results) >= max_pool:
-                    logger.info("OpenReview %s: reached max_pool=%d", venue, max_pool)
-                    return results
+                papers.append(
+                    ConferencePaper(
+                        paper_id=paper_id or url,
+                        title=str(title),
+                        authors=authors,
+                        abstract=str(abstract),
+                        url=url,
+                        arxiv_id=arxiv_id,
+                    )
+                )
 
             total = data.get("count", 0)
             offset += limit
-            if offset >= total or offset >= max_pool * 5:
+            if offset >= total:
                 break
 
-    logger.info("OpenReview %s: %d papers after keyword filter", venue, len(results))
-    return results
+    logger.info("OpenReview %s: fetched %d papers", venue, len(papers))
+    return papers

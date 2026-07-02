@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { sourcesApi, type SourceCreate } from "../api/sources";
+import { conferenceApi, type ConferenceStatus } from "../api/conference";
+import { utcToJst } from "../utils/timezone";
 
 const ARXIV_CATEGORY_PRESETS: { id: string; desc: string }[] = [
   { id: "cs.AI",   desc: "Artificial Intelligence" },
@@ -58,6 +60,8 @@ export default function SourceForm() {
   const [submitting, setSubmitting] = useState(false);
   const [sourceType, setSourceType] = useState<"arxiv" | "conference">("arxiv");
   const [conferenceName, setConferenceName] = useState("");
+  const [confStatus, setConfStatus] = useState<ConferenceStatus | null>(null);
+  const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
     if (!isEdit) return;
@@ -137,6 +141,30 @@ export default function SourceForm() {
     }
   };
 
+  // 学会名が変わったら同期状況を取得
+  useEffect(() => {
+    if (sourceType !== "conference" || !conferenceName) {
+      setConfStatus(null);
+      return;
+    }
+    conferenceApi.status(conferenceName).then(setConfStatus).catch(() => setConfStatus(null));
+  }, [sourceType, conferenceName]);
+
+  const handleSync = async () => {
+    if (!conferenceName) return;
+    setSyncing(true);
+    try {
+      const result = await conferenceApi.sync(conferenceName);
+      alert(`同期完了: ${result.synced_count} 件`);
+      const status = await conferenceApi.status(conferenceName);
+      setConfStatus(status);
+    } catch (e: unknown) {
+      alert(e instanceof Error ? e.message : "同期に失敗しました");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   const toggleCategory = (cat: string) => {
     setInterest((prev) => ({
       ...prev,
@@ -210,14 +238,49 @@ export default function SourceForm() {
         {sourceType === "conference" && (
           <fieldset style={{ marginBottom: "16px", padding: "12px" }}>
             <legend>学会設定</legend>
-            <div>
+            <div style={{ marginBottom: "12px" }}>
               <label>学会名<br />
-                <select value={conferenceName} onChange={(e) => setConferenceName(e.target.value)} required={sourceType === "conference"}>
+                <select
+                  value={conferenceName}
+                  onChange={(e) => setConferenceName(e.target.value)}
+                  required={sourceType === "conference"}
+                >
                   <option value="">選択してください</option>
                   {CONFERENCE_OPTIONS.map(c => <option key={c} value={c}>{c}</option>)}
                 </select>
               </label>
             </div>
+            {conferenceName && (
+              <div style={{ background: "#f5f5f5", padding: "10px", borderRadius: "4px" }}>
+                <div style={{ fontSize: "13px", marginBottom: "6px" }}>
+                  {confStatus === null ? (
+                    <span style={{ color: "#888" }}>同期状況を確認中...</span>
+                  ) : confStatus.paper_count === 0 ? (
+                    <span style={{ color: "#c00" }}>未同期（同期が必要です）</span>
+                  ) : (
+                    <span style={{ color: "#060" }}>
+                      {confStatus.paper_count.toLocaleString()} 件キャッシュ済み
+                      {confStatus.last_synced_at && (
+                        <span style={{ color: "#666", marginLeft: "8px" }}>
+                          （最終同期: {utcToJst(confStatus.last_synced_at)}）
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSync}
+                  disabled={syncing}
+                  style={{ fontSize: "13px" }}
+                >
+                  {syncing ? "同期中（数分かかります）..." : "同期する"}
+                </button>
+                <span style={{ fontSize: "11px", color: "#888", marginLeft: "8px" }}>
+                  初回は CVF: 数分、OpenReview: 数十秒かかります
+                </span>
+              </div>
+            )}
           </fieldset>
         )}
 
