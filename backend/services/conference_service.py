@@ -169,7 +169,8 @@ async def _fetch_cvf_listing(key: str, client: httpx.AsyncClient) -> list[dict]:
     """CVF メインページから全論文のメタ情報を取得する（abstract 未取得）。"""
     from bs4 import BeautifulSoup
 
-    resp = await client.get(f"https://openaccess.thecvf.com/{key}")
+    # トップページは日付リンクしかないため ?day=all で全論文一覧を取得
+    resp = await client.get(f"https://openaccess.thecvf.com/{key}?day=all")
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
