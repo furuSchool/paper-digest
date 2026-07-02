@@ -1,14 +1,33 @@
 import asyncio
 import io
 import logging
+import os
+import uuid as uuid_module
 from urllib.parse import urljoin
 import httpx
-from google.oauth2.credentials import Credentials
 
 logger = logging.getLogger(__name__)
 
 _SEMAPHORE = asyncio.Semaphore(5)
-_TIMEOUT = 60.0  # PDF は大きいので長めに
+_TIMEOUT = 60.0
+
+# 一時 PNG ストレージ（プロセス内メモリ）
+# Render 無料枠はスリープ時にプロセスが落ちるので自動クリアされる
+_temp_figures: dict[str, bytes] = {}
+
+
+def store_temp_figure(image_bytes: bytes) -> str:
+    uid = str(uuid_module.uuid4())
+    _temp_figures[uid] = image_bytes
+    return uid
+
+
+def get_temp_figure(uid: str) -> bytes | None:
+    return _temp_figures.get(uid)
+
+
+def _backend_url() -> str:
+    return os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
 
 
 # ─── 変換ユーティリティ ──────────────────────────────────────────────────────
@@ -44,7 +63,6 @@ async def _download(url: str, client: httpx.AsyncClient) -> tuple[bytes, str] | 
 def _find_figure_url(soup: "BeautifulSoup", base_url: str) -> str | None:  # type: ignore[name-defined]
     """HTML から最初の figure 画像 URL を返す。"""
     for figure in soup.find_all("figure"):
-        # <picture><source type="image/png"> を優先
         picture = figure.find("picture")
         if picture:
             for source in picture.find_all("source"):
@@ -66,8 +84,13 @@ def _find_figure_url(soup: "BeautifulSoup", base_url: str) -> str | None:  # typ
 
 async def _fetch_html_figure_bytes(
     arxiv_id: str, client: httpx.AsyncClient
-) -> bytes | None:
-    """arXiv HTML 版から figure 1 を PNG bytes で返す（SVG/PDF→PNG 変換含む）。"""
+) -> tuple[bytes, bool] | None:
+    """
+    arXiv HTML 版から figure 1 を取得する。
+    戻り値: (PNG bytes, is_already_raster)
+      is_already_raster=True  → 元が PNG/JPG（変換済み不要）
+      is_already_raster=False → SVG/PDF を PNG に変換した
+    """
     try:
         resp = await client.get(f"https://arxiv.org/html/{arxiv_id}", timeout=30)
         if resp.status_code != 200 or "html" not in resp.headers.get("content-type", ""):
@@ -86,14 +109,18 @@ async def _fetch_html_figure_bytes(
 
         lower = raw_url.lower()
         if "svg" in ct or lower.endswith((".svg", ".eps")):
-            return await asyncio.get_running_loop().run_in_executor(
+            png = await asyncio.get_running_loop().run_in_executor(
                 None, _to_png, image_bytes, "svg"
             )
+            return (png, False) if png else None
         if "pdf" in ct or lower.endswith(".pdf"):
-            return await asyncio.get_running_loop().run_in_executor(
+            png = await asyncio.get_running_loop().run_in_executor(
                 None, _to_png, image_bytes, "pdf"
             )
-        return image_bytes  # PNG / JPG はそのまま
+            return (png, False) if png else None
+
+        # PNG / JPG: 元 URL を記録しておく（メールで直接使える）
+        return (image_bytes, True)
 
     except Exception as e:
         logger.debug("HTML figure fetch failed for %s: %s", arxiv_id, e)
@@ -119,35 +146,10 @@ async def _fetch_pdf_page1_bytes(
     return None
 
 
-# ─── Drive アップロード ──────────────────────────────────────────────────────
-
-def _upload_to_drive(image_bytes: bytes, filename: str, creds: Credentials) -> str:
-    """画像を Google Drive にアップロードして公開 URL を返す。"""
-    from googleapiclient.discovery import build
-    from googleapiclient.http import MediaIoBaseUpload
-
-    drive_svc = build("drive", "v3", credentials=creds)
-    media = MediaIoBaseUpload(io.BytesIO(image_bytes), mimetype="image/png")
-    file = drive_svc.files().create(
-        body={"name": filename}, media_body=media, fields="id"
-    ).execute()
-    file_id: str = file["id"]
-
-    drive_svc.permissions().create(
-        fileId=file_id,
-        body={"type": "anyone", "role": "reader"},
-    ).execute()
-
-    return f"https://drive.google.com/uc?id={file_id}"
-
-
 # ─── 公開 API ────────────────────────────────────────────────────────────────
 
 async def fetch_figure_url(arxiv_id: str | None) -> str | None:
-    """
-    プレビュー用: arXiv HTML から figure URL を返す（Drive アップロードなし）。
-    HTML figure が見つからない場合は arXiv PDF URL を返す（フロントでリンク表示用）。
-    """
+    """プレビュー用: arXiv HTML の figure URL、なければ PDF URL を返す。"""
     if not arxiv_id:
         return None
 
@@ -161,14 +163,12 @@ async def fetch_figure_url(arxiv_id: str | None) -> str | None:
                 resp = await client.get(f"https://arxiv.org/html/{arxiv_id}")
                 if resp.status_code == 200 and "html" in resp.headers.get("content-type", ""):
                     from bs4 import BeautifulSoup
-                    soup = BeautifulSoup(resp.text, "html.parser")
-                    url = _find_figure_url(soup, str(resp.url))
+                    url = _find_figure_url(BeautifulSoup(resp.text, "html.parser"), str(resp.url))
                     if url:
                         return url
         except Exception as e:
             logger.debug("preview figure fetch failed for %s: %s", arxiv_id, e)
 
-    # フォールバック: PDF URL（プレビューではリンクとして使用）
     return f"https://arxiv.org/pdf/{arxiv_id}"
 
 
@@ -177,15 +177,16 @@ async def fetch_figures(arxiv_ids: list[str | None]) -> list[str | None]:
     return list(await asyncio.gather(*[fetch_figure_url(aid) for aid in arxiv_ids]))
 
 
-async def fetch_and_upload_figure(
-    arxiv_id: str | None, creds: Credentials
-) -> str | None:
+async def prepare_figure_for_embed(arxiv_id: str | None) -> tuple[str, bool] | None:
     """
-    配信用: figure を取得・変換して Drive にアップロード。
-    優先順位:
-      1. arXiv HTML の figure 1（PNG/JPG/SVG/PDF を PNG に変換）
-      2. arXiv PDF の1ページ目（HTML figure が取れない場合のフォールバック）
-    どちらも取得できない場合は None。
+    配信用: figure を PNG bytes にして一時ストアに保存し、
+    バックエンドの一時 URL を返す。Drive は使用しない。
+
+    戻り値: (embed_url, email_safe)
+      embed_url  → insertInlineImage に渡す URL（バックエンド一時 URL）
+      email_safe → True ならメール <img> にも使える（直接 PNG/JPG URL）
+
+    None なら figure なし。
     """
     if not arxiv_id:
         return None
@@ -197,39 +198,38 @@ async def fetch_and_upload_figure(
                 follow_redirects=True,
                 headers={"User-Agent": "paper-digest-bot/1.0"},
             ) as client:
-                # 1. HTML figure を試みる
-                image_bytes = await _fetch_html_figure_bytes(arxiv_id, client)
+                # 1. arXiv HTML の figure を試みる
+                html_result = await _fetch_html_figure_bytes(arxiv_id, client)
+                if html_result:
+                    png_bytes, _is_raster = html_result
+                    uid = store_temp_figure(png_bytes)
+                    url = f"{_backend_url()}/figure/temp/{uid}"
+                    logger.info("HTML figure prepared for %s: %s", arxiv_id, url)
+                    return url, False  # バックエンド一時 URL はメールに不向き
 
-                # 2. 取れなければ PDF 1ページ目にフォールバック
-                if image_bytes is None:
-                    logger.info(
-                        "No HTML figure for %s, falling back to PDF page 1", arxiv_id
-                    )
-                    image_bytes = await _fetch_pdf_page1_bytes(arxiv_id, client)
-
-                if image_bytes is None:
-                    logger.debug("No figure available for %s", arxiv_id)
-                    return None
-
-                filename = f"figure_{arxiv_id}.png"
-                drive_url = await asyncio.get_running_loop().run_in_executor(
-                    None, _upload_to_drive, image_bytes, filename, creds
-                )
-                logger.info("Figure uploaded to Drive for %s: %s", arxiv_id, drive_url)
-                return drive_url
+                # 2. PDF 1ページ目フォールバック
+                logger.info("No HTML figure for %s, falling back to PDF page 1", arxiv_id)
+                pdf_png = await _fetch_pdf_page1_bytes(arxiv_id, client)
+                if pdf_png:
+                    uid = store_temp_figure(pdf_png)
+                    url = f"{_backend_url()}/figure/temp/{uid}"
+                    logger.info("PDF page 1 prepared for %s: %s", arxiv_id, url)
+                    return url, False
 
         except Exception as e:
-            logger.warning("fetch_and_upload_figure failed for %s: %s", arxiv_id, e)
+            logger.warning("prepare_figure_for_embed failed for %s: %s", arxiv_id, e)
 
     return None
 
 
-async def fetch_and_upload_figures(
-    arxiv_ids: list[str | None], creds: Credentials
+async def prepare_figures_for_embed(
+    arxiv_ids: list[str | None],
 ) -> list[str | None]:
-    """複数論文の figure を Drive にアップロードして URL リストを返す（配信用）。"""
-    return list(
-        await asyncio.gather(
-            *[fetch_and_upload_figure(aid, creds) for aid in arxiv_ids]
-        )
+    """
+    複数論文の figure をまとめて準備する（配信用）。
+    戻り値: 各論文の embed_url リスト（取得失敗は None）。
+    """
+    results = await asyncio.gather(
+        *[prepare_figure_for_embed(aid) for aid in arxiv_ids]
     )
+    return [r[0] if r else None for r in results]

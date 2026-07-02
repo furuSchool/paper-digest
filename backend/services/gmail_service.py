@@ -13,11 +13,9 @@ def _build_email_body(papers: list[PaperSummary], doc_url: str) -> str:
             if paper.citation_count is not None
             else ""
         )
-        figure_html = (
-            f'<img src="{paper.figure_url}" style="max-width:320px;display:block;margin:6px 0;" alt="figure 1" /><br>'
-            if paper.figure_url
-            else ""
-        )
+        # figure_url はバックエンド一時 URL のためメールでは使用しない
+        # （メール開封時には一時 URL が失効している可能性がある）
+        figure_html = ""
         items.append(
             f'<li style="margin-bottom:12px;">'
             f'<a href="{paper.url}" style="font-weight:bold;">[{i}] {paper.title}</a><br>'

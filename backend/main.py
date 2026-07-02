@@ -11,7 +11,7 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 from database import init_db
-from routers import sources, digest, auth, conference
+from routers import sources, digest, auth, conference, figures
 
 
 @asynccontextmanager
@@ -35,6 +35,7 @@ app.include_router(sources.router)
 app.include_router(digest.router)
 app.include_router(auth.router)
 app.include_router(conference.router)
+app.include_router(figures.router)
 
 
 @app.get("/health")

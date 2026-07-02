@@ -303,21 +303,21 @@ async def _run_digest(
         if not creds:
             raise HTTPException(status_code=401, detail="Google not authenticated")
 
-        # Figure を Drive にアップロード（SVG→PNG 変換含む）
+        # Figure を PNG 化してバックエンド一時エンドポイントに保存
         try:
             arxiv_ids = [ps.arxiv_id for ps in paper_summaries_result]
-            figure_urls = await figure_service.fetch_and_upload_figures(arxiv_ids, creds)
+            figure_urls = await figure_service.prepare_figures_for_embed(arxiv_ids)
             paper_summaries_result = [
                 ps.model_copy(update={"figure_url": fig_url})
                 for ps, fig_url in zip(paper_summaries_result, figure_urls)
             ]
             logger.info(
-                "Figure upload 完了: %d/%d 件取得",
+                "Figure 準備完了: %d/%d 件取得",
                 sum(1 for u in figure_urls if u),
                 len(figure_urls),
             )
         except Exception as e:
-            logger.warning("Figure upload failed, continuing without figures: %s", e)
+            logger.warning("Figure preparation failed, continuing without figures: %s", e)
 
         doc_url = await docs_service.create_doc(
             creds=creds,
