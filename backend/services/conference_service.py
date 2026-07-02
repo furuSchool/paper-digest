@@ -12,17 +12,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 logger = logging.getLogger(__name__)
 
 CONFERENCE_CONFIGS: dict[str, dict] = {
+    # CVF 系 (openaccess.thecvf.com をスクレイピング)
     "CVPR2026": {"type": "cvf", "key": "CVPR2026"},
     "CVPR2025": {"type": "cvf", "key": "CVPR2025"},
     "ICCV2025": {"type": "cvf", "key": "ICCV2025"},
     "ICCV2023": {"type": "cvf", "key": "ICCV2023"},
     "ECCV2024": {"type": "cvf", "key": "ECCV2024"},
-    "ICLR2026": {"type": "openreview", "venue": "ICLR.cc/2026/Conference"},
-    "ICLR2025": {"type": "openreview", "venue": "ICLR.cc/2025/Conference"},
-    "NeurIPS2025": {"type": "openreview", "venue": "NeurIPS.cc/2025/Conference"},
-    "NeurIPS2024": {"type": "openreview", "venue": "NeurIPS.cc/2024/Conference"},
-    "ICML2025": {"type": "openreview", "venue": "ICML.cc/2025/Conference"},
-    "ICML2024": {"type": "openreview", "venue": "ICML.cc/2024/Conference"},
+    # AI/ML 系 (OpenReview API は認証必須のため Semantic Scholar を使用)
+    "ICLR2026": {"type": "semantic_scholar", "venue": "ICLR", "year": 2026},
+    "ICLR2025": {"type": "semantic_scholar", "venue": "ICLR", "year": 2025},
+    "NeurIPS2025": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2025},
+    "NeurIPS2024": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2024},
+    "ICML2025": {"type": "semantic_scholar", "venue": "ICML", "year": 2025},
+    "ICML2024": {"type": "semantic_scholar", "venue": "ICML", "year": 2024},
 }
 
 CONFERENCE_NAMES = list(CONFERENCE_CONFIGS.keys())
@@ -53,6 +55,8 @@ async def sync_conference_papers(conference_name: str, db: AsyncSession) -> int:
 
     if config["type"] == "cvf":
         papers = await _fetch_all_cvf(config["key"])
+    elif config["type"] == "semantic_scholar":
+        papers = await _fetch_all_semantic_scholar(config["venue"], config["year"])
     else:
         papers = await _fetch_all_openreview(config["venue"])
 
@@ -268,6 +272,84 @@ async def _fetch_all_cvf(key: str) -> list[ConferencePaper]:
         for p, abstract in zip(raw, abstracts)
     ]
     logger.info("CVF %s: fetched %d papers with abstracts", key, len(papers))
+    return papers
+
+
+# ─── Semantic Scholar (ICLR / NeurIPS / ICML など) ──────────────────────────
+
+_SS_BASE = "https://api.semanticscholar.org/graph/v1"
+_SS_PAGE_SIZE = 1000
+
+
+def _ss_headers() -> dict[str, str]:
+    import os
+    key = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
+    return {"x-api-key": key} if key else {}
+
+
+async def _fetch_all_semantic_scholar(venue_query: str, year: int) -> list[ConferencePaper]:
+    """Semantic Scholar の venue 検索で学会論文を全件取得する。"""
+    papers: list[ConferencePaper] = []
+    token: str | None = None
+
+    async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
+        while True:
+            params: dict[str, object] = {
+                "query": "*",
+                "venue": venue_query,
+                "fields": "title,abstract,authors,externalIds",
+                "year": str(year),
+                "limit": _SS_PAGE_SIZE,
+            }
+            if token:
+                params["token"] = token
+
+            resp = await client.get(
+                f"{_SS_BASE}/paper/search/bulk",
+                params=params,
+                headers=_ss_headers(),
+            )
+            if resp.status_code != 200:
+                logger.warning(
+                    "Semantic Scholar API %d for venue=%s year=%d",
+                    resp.status_code, venue_query, year,
+                )
+                break
+
+            data = resp.json()
+            for paper in data.get("data", []):
+                title = paper.get("title") or ""
+                if not title:
+                    continue
+                abstract = paper.get("abstract") or ""
+                authors = [a.get("name", "") for a in paper.get("authors", [])]
+                ext = paper.get("externalIds") or {}
+                arxiv_id: str | None = ext.get("ArXiv")
+                paper_id = paper.get("paperId", "")
+                url = (
+                    f"https://arxiv.org/abs/{arxiv_id}"
+                    if arxiv_id
+                    else f"https://www.semanticscholar.org/paper/{paper_id}"
+                )
+                papers.append(
+                    ConferencePaper(
+                        paper_id=paper_id or url,
+                        title=title,
+                        authors=authors,
+                        abstract=abstract,
+                        url=url,
+                        arxiv_id=arxiv_id,
+                    )
+                )
+
+            token = data.get("token")
+            if not token:
+                break
+
+    logger.info(
+        "Semantic Scholar venue=%s year=%d: fetched %d papers",
+        venue_query, year, len(papers),
+    )
     return papers
 
 
