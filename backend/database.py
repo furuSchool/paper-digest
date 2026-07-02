@@ -66,15 +66,16 @@ async def get_db() -> AsyncSession:
 
 
 async def run_migrations() -> None:
-    """SQLite ローカル開発用: 既存テーブルへの新カラム追加。カラムが既存の場合は無視する。"""
-    if not _IS_SQLITE:
-        return  # PostgreSQL では create_all() で全カラムが作成されるためスキップ
+    """既存テーブルへの新カラム追加マイグレーション。カラムが既存の場合は無視する。
+    create_all() は新規テーブル作成のみで既存テーブルへのカラム追加は行わないため、
+    SQLite・PostgreSQL 両方でこの関数が必要。
+    """
     migrations = [
-        "ALTER TABLE sources ADD COLUMN dedup_enabled BOOLEAN NOT NULL DEFAULT 1",
-        "ALTER TABLE sources ADD COLUMN citation_filter_enabled BOOLEAN NOT NULL DEFAULT 0",
+        "ALTER TABLE sources ADD COLUMN dedup_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+        "ALTER TABLE sources ADD COLUMN citation_filter_enabled BOOLEAN NOT NULL DEFAULT FALSE",
         "ALTER TABLE sources ADD COLUMN citation_top_multiplier INTEGER NOT NULL DEFAULT 5",
         "ALTER TABLE sources ADD COLUMN llm_prompt TEXT",
-        "ALTER TABLE sources ADD COLUMN last_triggered_at DATETIME",
+        "ALTER TABLE sources ADD COLUMN last_triggered_at TIMESTAMPTZ",
         "ALTER TABLE sources ADD COLUMN conference_name TEXT",
     ]
     async with engine.begin() as conn:
