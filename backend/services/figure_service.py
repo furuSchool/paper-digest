@@ -23,26 +23,18 @@ async def _download_image(url: str, client: httpx.AsyncClient) -> tuple[bytes, s
         return None
 
 
-def _svg_to_png(svg_bytes: bytes) -> bytes | None:
-    """SVG を PNG に変換する。変換できない場合は None。"""
+def _to_png(image_bytes: bytes, filetype: str) -> bytes | None:
+    """SVG / EPS / PDF を PyMuPDF で PNG にラスタライズする。失敗時は None。"""
     try:
-        import cairosvg  # type: ignore[import-untyped]
-        return cairosvg.svg2png(bytestring=svg_bytes, output_width=640)
-    except Exception:
-        pass
-
-    try:
-        from svglib.svglib import svg2rlg  # type: ignore[import-untyped]
-        from reportlab.graphics import renderPM  # type: ignore[import-untyped]
-        drawing = svg2rlg(io.BytesIO(svg_bytes))
-        if drawing is None:
+        import fitz  # PyMuPDF
+        doc = fitz.open(stream=image_bytes, filetype=filetype)
+        if doc.page_count == 0:
             return None
-        out = io.BytesIO()
-        renderPM.drawToFile(drawing, out, fmt="PNG")
-        return out.getvalue()
-    except Exception:
-        pass
-
+        page = doc[0]
+        pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
+        return pix.tobytes("png")
+    except Exception as e:
+        logger.debug("%s→PNG conversion failed: %s", filetype.upper(), e)
     return None
 
 
@@ -152,19 +144,21 @@ async def fetch_and_upload_figure(
 
                 image_bytes, content_type = result
 
-                # SVG/EPS は PNG に変換
+                # SVG / EPS / PDF → PyMuPDF で PNG にラスタライズ
                 lower_url = raw_url.lower()
-                is_svg = "svg" in content_type or lower_url.endswith(".svg")
-                is_eps = lower_url.endswith(".eps")
+                if "svg" in content_type or lower_url.endswith(".svg") or lower_url.endswith(".eps"):
+                    filetype = "svg"
+                elif "pdf" in content_type or lower_url.endswith(".pdf"):
+                    filetype = "pdf"
+                else:
+                    filetype = None
 
-                if is_svg or is_eps:
+                if filetype:
                     png_bytes = await asyncio.get_running_loop().run_in_executor(
-                        None, _svg_to_png, image_bytes
+                        None, _to_png, image_bytes, filetype
                     )
                     if png_bytes is None:
-                        logger.debug(
-                            "SVG→PNG conversion not available for %s, skipping", arxiv_id
-                        )
+                        logger.debug("%s→PNG failed for %s, skipping", filetype, arxiv_id)
                         return None
                     image_bytes = png_bytes
 
