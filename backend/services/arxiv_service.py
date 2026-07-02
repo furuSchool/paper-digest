@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -8,6 +9,10 @@ import httpx
 
 MAX_PAPERS_PER_QUERY = 300
 ARXIV_TIMEOUT_SEC = 300
+# 429 発生時のリトライ待機秒数（段階的に延長）
+_RATE_LIMIT_RETRY_DELAYS = [30, 60, 120]
+
+logger = logging.getLogger(__name__)
 
 _arxiv_client = arxiv.Client(page_size=100, delay_seconds=5, num_retries=3)
 
@@ -103,23 +108,32 @@ async def fetch_papers(
         ]
 
     loop = asyncio.get_running_loop()
-    try:
-        papers = await asyncio.wait_for(
-            loop.run_in_executor(None, _fetch),
-            timeout=ARXIV_TIMEOUT_SEC,
-        )
-    except TimeoutError:
-        raise RuntimeError(
-            f"arXiv API が {ARXIV_TIMEOUT_SEC} 秒以内に応答しませんでした"
-        )
-    except arxiv.HTTPError as e:
-        if e.status == 429:
+    for attempt, delay in enumerate([0] + _RATE_LIMIT_RETRY_DELAYS):
+        if delay > 0:
+            logger.warning(
+                "arXiv 429: %d秒待機してリトライ (%d/%d)",
+                delay, attempt, len(_RATE_LIMIT_RETRY_DELAYS),
+            )
+            await asyncio.sleep(delay)
+        try:
+            papers = await asyncio.wait_for(
+                loop.run_in_executor(None, _fetch),
+                timeout=ARXIV_TIMEOUT_SEC,
+            )
+            return papers
+        except TimeoutError:
             raise RuntimeError(
-                "arXiv API からレート制限（429 Too Many Requests）を受けました。しばらく時間を空けてください。"
-            ) from e
-        raise RuntimeError(f"arXiv API エラー (HTTP {e.status}): {e}") from e
-
-    return papers
+                f"arXiv API が {ARXIV_TIMEOUT_SEC} 秒以内に応答しませんでした"
+            )
+        except arxiv.HTTPError as e:
+            if e.status == 429 and attempt < len(_RATE_LIMIT_RETRY_DELAYS):
+                continue
+            if e.status == 429:
+                raise RuntimeError(
+                    "arXiv API からレート制限（429 Too Many Requests）を受けました。しばらく時間を空けてください。"
+                ) from e
+            raise RuntimeError(f"arXiv API エラー (HTTP {e.status}): {e}") from e
+    raise RuntimeError("arXiv API: リトライ上限に達しました")
 
 
 _ARXIV_ATOM_NS = {
@@ -190,20 +204,32 @@ async def fetch_papers_by_ids(
     if not arxiv_ids:
         return []
 
-    async with httpx.AsyncClient(timeout=ARXIV_TIMEOUT_SEC) as http_client:
-        resp = await http_client.get(
-            "https://export.arxiv.org/api/query",
-            params={
-                "id_list": ",".join(arxiv_ids),
-                "start": 0,
-                "max_results": len(arxiv_ids),
-            },
-        )
-        resp.raise_for_status()
+    for attempt, delay in enumerate([0] + _RATE_LIMIT_RETRY_DELAYS):
+        if delay > 0:
+            logger.warning(
+                "arXiv 429 (fetch_by_ids): %d秒待機してリトライ (%d/%d)",
+                delay, attempt, len(_RATE_LIMIT_RETRY_DELAYS),
+            )
+            await asyncio.sleep(delay)
 
-    root = ET.fromstring(resp.text)
-    papers = [
-        _parse_atom_entry(entry, matched_by_keyword)
-        for entry in root.findall("atom:entry", _ARXIV_ATOM_NS)
-    ]
-    return papers
+        async with httpx.AsyncClient(timeout=ARXIV_TIMEOUT_SEC) as http_client:
+            resp = await http_client.get(
+                "https://export.arxiv.org/api/query",
+                params={
+                    "id_list": ",".join(arxiv_ids),
+                    "start": 0,
+                    "max_results": len(arxiv_ids),
+                },
+            )
+
+        if resp.status_code == 429 and attempt < len(_RATE_LIMIT_RETRY_DELAYS):
+            continue
+
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+        return [
+            _parse_atom_entry(entry, matched_by_keyword)
+            for entry in root.findall("atom:entry", _ARXIV_ATOM_NS)
+        ]
+
+    raise RuntimeError("arXiv API (fetch_by_ids): リトライ上限に達しました")

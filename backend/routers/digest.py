@@ -325,7 +325,7 @@ async def trigger_digest(
                 continue
 
         if not first_execution:
-            await asyncio.sleep(5)
+            await asyncio.sleep(30)
         first_execution = False
 
         try:

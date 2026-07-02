@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime, timezone
 from google.oauth2.credentials import Credentials
@@ -5,6 +6,8 @@ from google_auth_oauthlib.flow import Flow
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from models import GoogleToken
+
+logger = logging.getLogger(__name__)
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.send",
@@ -88,19 +91,26 @@ async def get_credentials(db: AsyncSession) -> Credentials | None:
         client_id=os.getenv("GOOGLE_CLIENT_ID"),
         client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
         scopes=SCOPES,
+        expiry=token.token_expiry,
     )
 
-    if creds.expired and creds.refresh_token:
-        import google.auth.transport.requests
-        request = google.auth.transport.requests.Request()
-        creds.refresh(request)
+    if (creds.expired or not creds.valid) and creds.refresh_token:
+        logger.info("Google token expired, refreshing...")
+        try:
+            import google.auth.transport.requests
+            request = google.auth.transport.requests.Request()
+            creds.refresh(request)
 
-        token.access_token = creds.token
-        token.token_expiry = creds.expiry or datetime.now(timezone.utc)
-        if token.token_expiry.tzinfo is None:
-            token.token_expiry = token.token_expiry.replace(tzinfo=timezone.utc)
-        token.updated_at = datetime.now(timezone.utc)
-        await db.commit()
+            token.access_token = creds.token
+            token.token_expiry = creds.expiry or datetime.now(timezone.utc)
+            if token.token_expiry.tzinfo is None:
+                token.token_expiry = token.token_expiry.replace(tzinfo=timezone.utc)
+            token.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+            logger.info("Google token refreshed successfully")
+        except Exception as e:
+            logger.error("Google token refresh failed: %s. Re-authentication required.", e)
+            return None
 
     return creds
 

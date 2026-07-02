@@ -25,9 +25,16 @@ jobs:
 
       - name: Trigger digest endpoint
         run: |
-          curl -X POST \
+          RESPONSE=$(curl -X POST \
             -H "X-API-Key: ${{ secrets.TRIGGER_API_KEY }}" \
             "${{ secrets.BACKEND_URL }}/digest/trigger" \
             --fail \
-            --silent \
-            --show-error
+            --show-error \
+            --write-out "\nHTTP_STATUS:%{http_code}")
+          echo "$RESPONSE"
+          # errors フィールドが空でなければ失敗扱いにする
+          ERRORS=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('errors',[]))" 2>/dev/null || echo "")
+          if [ "$ERRORS" != "[]" ] && [ -n "$ERRORS" ]; then
+            echo "::error::Digest errors detected: $ERRORS"
+            exit 1
+          fi
