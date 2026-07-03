@@ -34,6 +34,20 @@ def _backend_url() -> str:
 
 # ─── 変換ユーティリティ ──────────────────────────────────────────────────────
 
+def _cvf_html_to_pdf_url(url: str) -> str | None:
+    """CVF の abstract HTML URL を PDF URL に変換する。
+    例: .../content/ICCV2025/html/xxx.html → .../content/ICCV2025/papers/xxx.pdf
+    """
+    import re
+    m = re.match(
+        r"(https://openaccess\.thecvf\.com/content/[^/]+)/html/(.+?)\.html$",
+        url,
+    )
+    if m:
+        return f"{m.group(1)}/papers/{m.group(2)}.pdf"
+    return None
+
+
 def _to_png(image_bytes: bytes, filetype: str) -> bytes | None:
     """SVG / EPS / PDF を PyMuPDF で PNG にラスタライズする。失敗時は None。"""
     try:
@@ -170,8 +184,12 @@ async def fetch_figure_url(arxiv_id: str | None, paper_url: str | None = None) -
                 logger.debug("preview figure fetch failed for %s: %s", arxiv_id, e)
         return f"https://arxiv.org/pdf/{arxiv_id}"
 
-    if paper_url and paper_url.lower().endswith(".pdf"):
-        return paper_url
+    if paper_url:
+        if paper_url.lower().endswith(".pdf"):
+            return paper_url
+        cvf_pdf = _cvf_html_to_pdf_url(paper_url)
+        if cvf_pdf:
+            return cvf_pdf
 
     return None
 
@@ -217,16 +235,27 @@ async def prepare_figure_bytes(
                         logger.info("PDF page 1 fetched for %s (%d bytes)", arxiv_id, len(pdf_png))
                         return pdf_png
 
-                # 3. 非arXiv論文(CVF等): paper_urlがPDFならその1ページ目を使う
-                if paper_url and paper_url.lower().endswith(".pdf"):
-                    result = await _download(paper_url, client)
+                # 3. 非arXiv論文(CVF等): PDF URL を解決して1ページ目を取得
+                effective_pdf_url: str | None = None
+                if paper_url:
+                    if paper_url.lower().endswith(".pdf"):
+                        effective_pdf_url = paper_url
+                    else:
+                        # CVF HTML abstract URL → PDF URL に変換
+                        effective_pdf_url = _cvf_html_to_pdf_url(paper_url)
+
+                if effective_pdf_url:
+                    result = await _download(effective_pdf_url, client)
                     if result:
                         pdf_bytes, _ = result
                         png = await asyncio.get_running_loop().run_in_executor(
                             None, _to_png, pdf_bytes, "pdf"
                         )
                         if png:
-                            logger.info("CVF PDF figure fetched for %s (%d bytes)", paper_url, len(png))
+                            logger.info(
+                                "CVF PDF figure fetched for %s (%d bytes)",
+                                effective_pdf_url, len(png),
+                            )
                             return png
 
         except Exception as e:
