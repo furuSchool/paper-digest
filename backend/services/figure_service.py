@@ -9,6 +9,11 @@ logger = logging.getLogger(__name__)
 
 _SEMAPHORE = asyncio.Semaphore(5)
 _TIMEOUT = 60.0
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36"
+)
 
 # 一時 PNG ストレージ（プロセス内メモリ）
 # Render 無料枠はスリープ時にプロセスが落ちるので自動クリアされる
@@ -172,7 +177,7 @@ async def fetch_figure_url(arxiv_id: str | None, paper_url: str | None = None) -
                 async with httpx.AsyncClient(
                     timeout=30,
                     follow_redirects=True,
-                    headers={"User-Agent": "paper-digest-bot/1.0"},
+                    headers={"User-Agent": _BROWSER_UA},
                 ) as client:
                     resp = await client.get(f"https://arxiv.org/html/{arxiv_id}")
                     if resp.status_code == 200 and "html" in resp.headers.get("content-type", ""):
@@ -218,7 +223,7 @@ async def prepare_figure_bytes(
             async with httpx.AsyncClient(
                 timeout=_TIMEOUT,
                 follow_redirects=True,
-                headers={"User-Agent": "paper-digest-bot/1.0"},
+                headers={"User-Agent": _BROWSER_UA},
             ) as client:
                 if arxiv_id:
                     # 1. arXiv HTML の figure を試みる
