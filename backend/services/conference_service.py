@@ -17,6 +17,7 @@ CONFERENCE_CONFIGS: dict[str, dict] = {
     "CVPR2025": {"type": "cvf", "key": "CVPR2025"},
     "ICCV2025": {"type": "cvf", "key": "ICCV2025"},
     "ICCV2023": {"type": "cvf", "key": "ICCV2023"},
+    "ECCV2026": {"type": "cvf", "key": "ECCV2026"},
     "ECCV2024": {"type": "cvf", "key": "ECCV2024"},
     # AI/ML 系 (OpenReview API は認証必須のため Semantic Scholar を使用)
     "ICLR2026": {"type": "semantic_scholar", "venue": "ICLR", "year": 2026},
