@@ -13,18 +13,25 @@ logger = logging.getLogger(__name__)
 
 CONFERENCE_CONFIGS: dict[str, dict] = {
     # CVF 系 (openaccess.thecvf.com をスクレイピング)
+    # CVF 未公開の場合は fallback で Semantic Scholar を使用
+    "CVPR2027": {"type": "cvf", "key": "CVPR2027", "fallback": {"type": "semantic_scholar", "venue": "CVPR", "year": 2027}},
     "CVPR2026": {"type": "cvf", "key": "CVPR2026"},
     "CVPR2025": {"type": "cvf", "key": "CVPR2025"},
+    "ICCV2027": {"type": "cvf", "key": "ICCV2027", "fallback": {"type": "semantic_scholar", "venue": "ICCV", "year": 2027}},
     "ICCV2025": {"type": "cvf", "key": "ICCV2025"},
     "ICCV2023": {"type": "cvf", "key": "ICCV2023"},
     # ECCV2026: CVF未公開のため ecva.net/Conferences/2026/AcceptedPapers を使用
     "ECCV2026": {"type": "ecva", "year": 2026},
     "ECCV2024": {"type": "cvf", "key": "ECCV2024"},
     # AI/ML 系 (OpenReview API は認証必須のため Semantic Scholar を使用)
+    "ICLR2027": {"type": "semantic_scholar", "venue": "ICLR", "year": 2027},
     "ICLR2026": {"type": "semantic_scholar", "venue": "ICLR", "year": 2026},
     "ICLR2025": {"type": "semantic_scholar", "venue": "ICLR", "year": 2025},
+    "NeurIPS2026": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2026},
     "NeurIPS2025": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2025},
     "NeurIPS2024": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2024},
+    "ICML2027": {"type": "semantic_scholar", "venue": "ICML", "year": 2027},
+    "ICML2026": {"type": "semantic_scholar", "venue": "ICML", "year": 2026},
     "ICML2025": {"type": "semantic_scholar", "venue": "ICML", "year": 2025},
     "ICML2024": {"type": "semantic_scholar", "venue": "ICML", "year": 2024},
 }
@@ -55,14 +62,10 @@ async def sync_conference_papers(conference_name: str, db: AsyncSession) -> int:
     if not config:
         raise RuntimeError(f"Unknown conference: {conference_name}")
 
-    if config["type"] == "cvf":
-        papers = await _fetch_all_cvf(config["key"])
-    elif config["type"] == "ecva":
-        papers = await _fetch_all_ecva(config["year"])
-    elif config["type"] == "semantic_scholar":
-        papers = await _fetch_all_semantic_scholar(config["venue"], config["year"])
-    else:
-        papers = await _fetch_all_openreview(config["venue"])
+    papers = await _fetch_by_config(config)
+    if not papers and config.get("fallback"):
+        logger.info("%s: primary fetch returned 0, trying fallback", conference_name)
+        papers = await _fetch_by_config(config["fallback"])
 
     now = datetime.now(timezone.utc)
     upsert_sql = text("""
@@ -171,6 +174,18 @@ async def get_sync_status(
     )
     count, last_synced = result.one()
     return (count or 0, last_synced)
+
+
+# ─── フェッチ共通ディスパッチャ ─────────────────────────────────────────────
+
+async def _fetch_by_config(cfg: dict) -> list[ConferencePaper]:
+    if cfg["type"] == "cvf":
+        return await _fetch_all_cvf(cfg["key"])
+    if cfg["type"] == "ecva":
+        return await _fetch_all_ecva(cfg["year"])
+    if cfg["type"] == "semantic_scholar":
+        return await _fetch_all_semantic_scholar(cfg["venue"], cfg["year"])
+    return await _fetch_all_openreview(cfg["venue"])
 
 
 # ─── CVF スクレイピング ──────────────────────────────────────────────────────
