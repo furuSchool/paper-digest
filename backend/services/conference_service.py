@@ -17,7 +17,8 @@ CONFERENCE_CONFIGS: dict[str, dict] = {
     "CVPR2025": {"type": "cvf", "key": "CVPR2025"},
     "ICCV2025": {"type": "cvf", "key": "ICCV2025"},
     "ICCV2023": {"type": "cvf", "key": "ICCV2023"},
-    "ECCV2026": {"type": "cvf", "key": "ECCV2026"},
+    # ECCV2026: CVF未公開のため ecva.net/Conferences/2026/AcceptedPapers を使用
+    "ECCV2026": {"type": "ecva", "year": 2026},
     "ECCV2024": {"type": "cvf", "key": "ECCV2024"},
     # AI/ML 系 (OpenReview API は認証必須のため Semantic Scholar を使用)
     "ICLR2026": {"type": "semantic_scholar", "venue": "ICLR", "year": 2026},
@@ -56,6 +57,8 @@ async def sync_conference_papers(conference_name: str, db: AsyncSession) -> int:
 
     if config["type"] == "cvf":
         papers = await _fetch_all_cvf(config["key"])
+    elif config["type"] == "ecva":
+        papers = await _fetch_all_ecva(config["year"])
     elif config["type"] == "semantic_scholar":
         papers = await _fetch_all_semantic_scholar(config["venue"], config["year"])
     else:
@@ -287,6 +290,57 @@ async def _fetch_all_cvf(key: str) -> list[ConferencePaper]:
         for p, abstract in zip(raw, abstracts)
     ]
     logger.info("CVF %s: fetched %d papers with abstracts", key, len(papers))
+    return papers
+
+
+# ─── ECVA virtual proceedings (ECCV 2026 以降、CVF 公開前) ──────────────────
+
+async def _fetch_all_ecva(year: int) -> list[ConferencePaper]:
+    """eccv.ecva.net/Conferences/{year}/AcceptedPapers からタイトル・著者を取得する。
+    abstract は要ログインのため空。CVF open access 公開後は cvf タイプに切り替える。
+    """
+    url = f"https://eccv.ecva.net/Conferences/{year}/AcceptedPapers"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        )
+    }
+
+    async with httpx.AsyncClient(timeout=_TIMEOUT, headers=headers, follow_redirects=True) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        html = resp.text
+
+    pattern = (
+        r'href="(/virtual/\d+/poster/(\d+))">([^<]+)</a>'
+        r'.*?<div class="indented">\s*<i>\s*(.*?)\s*</i>'
+        r'.*?<td class="elc-keywords">\s*(.*?)\s*</td>'
+    )
+    matches = re.findall(pattern, html, re.DOTALL)
+    logger.info("ECVA %d: %d papers parsed", year, len(matches))
+
+    papers: list[ConferencePaper] = []
+    for url_path, paper_id, title_raw, authors_raw, keywords_raw in matches:
+        title = re.sub(r"\s+", " ", title_raw).strip()
+        authors = [
+            a.strip()
+            for a in re.split(r"[⋅,]", re.sub(r"\s+", " ", authors_raw))
+            if a.strip()
+        ]
+        keywords = re.sub(r"<[^>]+>", "", keywords_raw).strip()
+        paper_url = f"https://eccv.ecva.net{url_path}"
+        papers.append(
+            ConferencePaper(
+                paper_id=paper_id,
+                title=title,
+                authors=authors,
+                abstract=keywords,  # キーワードカテゴリを abstract に格納
+                url=paper_url,
+                arxiv_id=None,
+            )
+        )
+
     return papers
 
 
