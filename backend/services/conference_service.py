@@ -23,17 +23,17 @@ CONFERENCE_CONFIGS: dict[str, dict] = {
     # ECCV2026: CVF未公開のため ecva.net/Conferences/2026/AcceptedPapers を使用
     "ECCV2026": {"type": "ecva", "year": 2026},
     "ECCV2024": {"type": "cvf", "key": "ECCV2024"},
-    # AI/ML 系 (OpenReview API は認証必須のため Semantic Scholar を使用)
-    "ICLR2027": {"type": "semantic_scholar", "venue": "ICLR", "year": 2027},
-    "ICLR2026": {"type": "semantic_scholar", "venue": "ICLR", "year": 2026},
-    "ICLR2025": {"type": "semantic_scholar", "venue": "ICLR", "year": 2025},
-    "NeurIPS2026": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2026},
-    "NeurIPS2025": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2025},
-    "NeurIPS2024": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2024},
-    "ICML2027": {"type": "semantic_scholar", "venue": "ICML", "year": 2027},
-    "ICML2026": {"type": "semantic_scholar", "venue": "ICML", "year": 2026},
-    "ICML2025": {"type": "semantic_scholar", "venue": "ICML", "year": 2025},
-    "ICML2024": {"type": "semantic_scholar", "venue": "ICML", "year": 2024},
+    # AI/ML 系 (OpenReview v2 API を使用。未採択期間は fallback で Semantic Scholar)
+    "ICLR2027": {"type": "openreview", "venueid": "ICLR.cc/2027/Conference", "fallback": {"type": "semantic_scholar", "venue": "ICLR", "year": 2027}},
+    "ICLR2026": {"type": "openreview", "venueid": "ICLR.cc/2026/Conference", "fallback": {"type": "semantic_scholar", "venue": "ICLR", "year": 2026}},
+    "ICLR2025": {"type": "openreview", "venueid": "ICLR.cc/2025/Conference"},
+    "NeurIPS2026": {"type": "openreview", "venueid": "NeurIPS.cc/2026/Conference", "fallback": {"type": "semantic_scholar", "venue": "NeurIPS", "year": 2026}},
+    "NeurIPS2025": {"type": "openreview", "venueid": "NeurIPS.cc/2025/Conference"},
+    "NeurIPS2024": {"type": "openreview", "venueid": "NeurIPS.cc/2024/Conference"},
+    "ICML2027": {"type": "openreview", "venueid": "ICML.cc/2027/Conference", "fallback": {"type": "semantic_scholar", "venue": "ICML", "year": 2027}},
+    "ICML2026": {"type": "openreview", "venueid": "ICML.cc/2026/Conference", "fallback": {"type": "semantic_scholar", "venue": "ICML", "year": 2026}},
+    "ICML2025": {"type": "openreview", "venueid": "ICML.cc/2025/Conference"},
+    "ICML2024": {"type": "openreview", "venueid": "ICML.cc/2024/Conference"},
 }
 
 CONFERENCE_NAMES = list(CONFERENCE_CONFIGS.keys())
@@ -185,7 +185,9 @@ async def _fetch_by_config(cfg: dict) -> list[ConferencePaper]:
         return await _fetch_all_ecva(cfg["year"])
     if cfg["type"] == "semantic_scholar":
         return await _fetch_all_semantic_scholar(cfg["venue"], cfg["year"])
-    return await _fetch_all_openreview(cfg["venue"])
+    if cfg["type"] == "openreview":
+        return await _fetch_all_openreview(cfg["venueid"])
+    return []
 
 
 # ─── CVF スクレイピング ──────────────────────────────────────────────────────
