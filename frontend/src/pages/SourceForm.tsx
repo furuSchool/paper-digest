@@ -19,12 +19,12 @@ const ARXIV_CATEGORY_PRESETS: { id: string; desc: string }[] = [
 const ARXIV_CAT_PATTERN = /^[a-z-]+\.[A-Z]{2,}$/;
 
 const CONFERENCE_OPTIONS = [
-  "CVPR2026", "CVPR2025",
-  "ICCV2025", "ICCV2023",
+  "CVPR2027", "CVPR2026", "CVPR2025",
+  "ICCV2027", "ICCV2025", "ICCV2023",
   "ECCV2026", "ECCV2024",
-  "ICLR2026", "ICLR2025",
-  "NeurIPS2025", "NeurIPS2024",
-  "ICML2025", "ICML2024",
+  "ICLR2027", "ICLR2026", "ICLR2025",
+  "NeurIPS2026", "NeurIPS2025", "NeurIPS2024",
+  "ICML2027", "ICML2026", "ICML2025", "ICML2024",
 ];
 
 type FormInterest = {
