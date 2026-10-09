@@ -329,6 +329,8 @@ async def _fetch_all_ecva(year: int) -> list[ConferencePaper]:
             if a.strip()
         ]
         keywords = re.sub(r"<[^>]+>", "", keywords_raw).strip()
+        if not keywords:
+            continue
         paper_url = f"https://eccv.ecva.net{url_path}"
         papers.append(
             ConferencePaper(
