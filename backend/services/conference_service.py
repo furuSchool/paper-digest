@@ -38,7 +38,12 @@ CONFERENCE_CONFIGS: dict[str, dict] = {
 
 CONFERENCE_NAMES = list(CONFERENCE_CONFIGS.keys())
 
-_HEADERS = {"User-Agent": "paper-digest-bot/1.0"}
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+}
 _TIMEOUT = 60.0
 
 
@@ -450,6 +455,32 @@ def _openreview_val(content: dict, field: str) -> str | list:
     return v or ""
 
 
+_openreview_token: str | None = None
+
+
+async def _get_openreview_token(client: httpx.AsyncClient) -> str | None:
+    global _openreview_token
+    if _openreview_token:
+        return _openreview_token
+    import os
+    user = os.getenv("OPENREVIEW_USERNAME", "")
+    pwd  = os.getenv("OPENREVIEW_PASSWORD", "")
+    if not user or not pwd:
+        return None
+    try:
+        r = await client.post(
+            "https://api2.openreview.net/login",
+            json={"id": user, "password": pwd},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            _openreview_token = r.json().get("token")
+            return _openreview_token
+    except Exception:
+        pass
+    return None
+
+
 async def _fetch_all_openreview(venue: str) -> list[ConferencePaper]:
     """OpenReview v2 API から全論文を取得する（キーワードフィルタなし）。"""
     papers: list[ConferencePaper] = []
@@ -457,10 +488,14 @@ async def _fetch_all_openreview(venue: str) -> list[ConferencePaper]:
     limit = 1000
 
     async with httpx.AsyncClient(timeout=_TIMEOUT, headers=_HEADERS) as client:
+        token = await _get_openreview_token(client)
+        auth_headers = {"Authorization": f"Bearer {token}"} if token else {}
+
         while True:
             resp = await client.get(
                 "https://api2.openreview.net/notes",
                 params={"content.venueid": venue, "offset": offset, "limit": limit},
+                headers=auth_headers,
             )
             if resp.status_code != 200:
                 logger.warning("OpenReview API %d for %s", resp.status_code, venue)
