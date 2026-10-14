@@ -7,7 +7,7 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-_SEMAPHORE = asyncio.Semaphore(5)
+_SEMAPHORE = asyncio.Semaphore(2)
 _TIMEOUT = 60.0
 _BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -50,6 +50,17 @@ def _cvf_html_to_pdf_url(url: str) -> str | None:
     )
     if m:
         return f"{m.group(1)}/papers/{m.group(2)}.pdf"
+    return None
+
+
+def _openreview_to_pdf_url(url: str) -> str | None:
+    """OpenReview の forum URL を PDF URL に変換する。
+    例: https://openreview.net/forum?id=XXX → https://openreview.net/pdf?id=XXX
+    """
+    import re
+    m = re.match(r"https://openreview\.net/forum\?id=([^&]+)", url)
+    if m:
+        return f"https://openreview.net/pdf?id={m.group(1)}"
     return None
 
 
@@ -240,14 +251,16 @@ async def prepare_figure_bytes(
                         logger.info("PDF page 1 fetched for %s (%d bytes)", arxiv_id, len(pdf_png))
                         return pdf_png
 
-                # 3. 非arXiv論文(CVF等): PDF URL を解決して1ページ目を取得
+                # 3. 非arXiv論文(CVF/OpenReview等): PDF URL を解決して1ページ目を取得
                 effective_pdf_url: str | None = None
                 if paper_url:
                     if paper_url.lower().endswith(".pdf"):
                         effective_pdf_url = paper_url
                     else:
-                        # CVF HTML abstract URL → PDF URL に変換
-                        effective_pdf_url = _cvf_html_to_pdf_url(paper_url)
+                        effective_pdf_url = (
+                            _cvf_html_to_pdf_url(paper_url)
+                            or _openreview_to_pdf_url(paper_url)
+                        )
 
                 if effective_pdf_url:
                     result = await _download(effective_pdf_url, client)

@@ -313,6 +313,9 @@ async def _run_digest(
                 len(fig_bytes_list),
             )
             drive_urls = await docs_service.upload_figures_to_drive(creds, fig_bytes_list)
+            # Drive の公開パーミッション伝搬を待つ（insertInlineImage の失敗対策）
+            if any(u for u in drive_urls if u):
+                await asyncio.sleep(3)
             paper_summaries_result = [
                 ps.model_copy(update={"figure_url": url})
                 for ps, url in zip(paper_summaries_result, drive_urls)
