@@ -163,6 +163,20 @@ async def _run_digest(
         if not conf_papers:
             return DigestResult(source_id=source_id, papers=[], doc_url=None)
 
+        # abstract が無い/キーワードのみ(ECCV2026 等)の論文は、タイトルから arXiv の abstract を補完
+        for p in conf_papers:
+            if p.arxiv_id or (p.abstract and "eccv.ecva.net" not in p.url):
+                continue
+            try:
+                found = await figure_service.lookup_arxiv_by_title(p.title)
+            except Exception as e:
+                logger.debug("abstract lookup failed for %r: %s", p.title, e)
+                found = None
+            if found:
+                p.arxiv_id = found[0]
+                if found[1]:
+                    p.abstract = found[1]
+
         logger.info("[2/2] LLM 要約開始 (%d件)", len(conf_papers))
         t2 = time.perf_counter()
         summaries = await llm_service.summarize_papers(
@@ -295,6 +309,21 @@ async def _run_digest(
             )
             for p in selected
         ]
+
+    # arXiv ID 未解決の学会論文(ECCV2026/NeurIPS2026 等)はタイトルから解決して figure 取得を可能にする
+    if is_conference:
+        resolved: list[PaperSummary] = []
+        for ps in paper_summaries_result:
+            if not ps.arxiv_id:
+                try:
+                    aid = await figure_service.resolve_arxiv_id_by_title(ps.title)
+                except Exception as e:
+                    logger.debug("arXiv resolve failed for %r: %s", ps.title, e)
+                    aid = None
+                if aid:
+                    ps = ps.model_copy(update={"arxiv_id": aid})
+            resolved.append(ps)
+        paper_summaries_result = resolved
 
     doc_url = None
 

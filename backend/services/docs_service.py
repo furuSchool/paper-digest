@@ -82,13 +82,16 @@ def _build_doc_body(papers: list[PaperSummary], include_figures: bool = True) ->
         if paper.citation_count is not None:
             insert(f"引用数: {paper.citation_count}\n")
         insert(f"\n{paper.summary_ja}\n")
+        if paper.abstract:
+            insert(f"\nAbstract: {paper.abstract}\n")
 
     return insert_requests, link_requests
 
 
 def _upload_one_figure(drive_svc, png_bytes: bytes, filename: str) -> str:
     """PNG を Google Drive にアップロードし、誰でも閲覧可能な公開URLを返す。"""
-    media = MediaIoBaseUpload(io.BytesIO(png_bytes), mimetype="image/png", resumable=False)
+    mime = "image/jpeg" if png_bytes[:3] == b"\xff\xd8\xff" else "image/png"
+    media = MediaIoBaseUpload(io.BytesIO(png_bytes), mimetype=mime, resumable=False)
     file = drive_svc.files().create(
         body={"name": filename},
         media_body=media,
